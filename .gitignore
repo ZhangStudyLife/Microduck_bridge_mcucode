@@ -1,0 +1,6 @@
+/objects/
+/listings/
+/RTE/
+*.uvguix.*
+*.uvoptx
+/build.log
