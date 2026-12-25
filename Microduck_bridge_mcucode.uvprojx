@@ -339,7 +339,7 @@
               <MiscControls></MiscControls>
               <Define>AT32F402CBU7,USE_STDPERIPH_DRIVER,HEXT_VALUE=24000000</Define>
               <Undefine></Undefine>
-              <IncludePath>"$S/Device/Include";"$S/Device/Firmware/Peripherals/inc"</IncludePath>
+              <IncludePath></IncludePath>
             </VariousControls>
           </Cads>
           <Aads>
@@ -390,36 +390,6 @@
             </File>
           </Files>
         </Group>
-        <Group>
-          <GroupName>Device</GroupName>
-          <Files>
-            <File>
-              <FileName>startup_at32f402_405.s</FileName>
-              <FileType>2</FileType>
-              <FilePath>$$Device:AT32F402CBU7$Device/Source/ARM/startup_at32f402_405.s</FilePath>
-            </File>
-            <File>
-              <FileName>system_at32f402_405.c</FileName>
-              <FileType>1</FileType>
-              <FilePath>$$Device:AT32F402CBU7$Device/Source/system_at32f402_405.c</FilePath>
-            </File>
-            <File>
-              <FileName>at32f402_405_crm.c</FileName>
-              <FileType>1</FileType>
-              <FilePath>$$Device:AT32F402CBU7$Device/Firmware/Peripherals/src/at32f402_405_crm.c</FilePath>
-            </File>
-            <File>
-              <FileName>at32f402_405_gpio.c</FileName>
-              <FileType>1</FileType>
-              <FilePath>$$Device:AT32F402CBU7$Device/Firmware/Peripherals/src/at32f402_405_gpio.c</FilePath>
-            </File>
-            <File>
-              <FileName>at32f402_405_spi.c</FileName>
-              <FileType>1</FileType>
-              <FilePath>$$Device:AT32F402CBU7$Device/Firmware/Peripherals/src/at32f402_405_spi.c</FilePath>
-            </File>
-          </Files>
-        </Group>
       </Groups>
     </Target>
   </Targets>
@@ -428,6 +398,42 @@
     <components>
       <component Cclass="CMSIS" Cgroup="CORE" Cvendor="ARM" Cversion="6.1.0" condition="ARMv6_7_8-M Device">
         <package name="CMSIS" vendor="ARM" version="6.1.0"/>
+        <targetInfos>
+          <targetInfo name="Microduck_bridge_mcucode"/>
+        </targetInfos>
+      </component>
+      <component Cclass="Device" Cgroup="Startup" Cvendor="ArteryTek" Cversion="2.0.0">
+        <package name="AT32F402_405_DFP" vendor="ArteryTek" version="2.1.6"/>
+        <targetInfos>
+          <targetInfo name="Microduck_bridge_mcucode"/>
+        </targetInfos>
+      </component>
+      <component Cclass="Device" Cgroup="at32f402_405_conf" Cvendor="ArteryTek" Cversion="2.0.0">
+        <package name="AT32F402_405_DFP" vendor="ArteryTek" version="2.1.6"/>
+        <targetInfos>
+          <targetInfo name="Microduck_bridge_mcucode"/>
+        </targetInfos>
+      </component>
+      <component Cclass="Device" Cgroup="at32f402_405_firmware_library" Csub="misc" Cvendor="ArteryTek" Cversion="2.0.0">
+        <package name="AT32F402_405_DFP" vendor="ArteryTek" version="2.1.6"/>
+        <targetInfos>
+          <targetInfo name="Microduck_bridge_mcucode"/>
+        </targetInfos>
+      </component>
+      <component Cclass="Device" Cgroup="at32f402_405_firmware_library" Csub="crm" Cvendor="ArteryTek" Cversion="2.0.0">
+        <package name="AT32F402_405_DFP" vendor="ArteryTek" version="2.1.6"/>
+        <targetInfos>
+          <targetInfo name="Microduck_bridge_mcucode"/>
+        </targetInfos>
+      </component>
+      <component Cclass="Device" Cgroup="at32f402_405_firmware_library" Csub="gpio" Cvendor="ArteryTek" Cversion="2.0.0">
+        <package name="AT32F402_405_DFP" vendor="ArteryTek" version="2.1.6"/>
+        <targetInfos>
+          <targetInfo name="Microduck_bridge_mcucode"/>
+        </targetInfos>
+      </component>
+      <component Cclass="Device" Cgroup="at32f402_405_firmware_library" Csub="spi" Cvendor="ArteryTek" Cversion="2.0.0">
+        <package name="AT32F402_405_DFP" vendor="ArteryTek" version="2.1.6"/>
         <targetInfos>
           <targetInfo name="Microduck_bridge_mcucode"/>
         </targetInfos>
