@@ -408,6 +408,16 @@
               <FileType>1</FileType>
               <FilePath>$$Device:AT32F402CBU7$Device/Firmware/Peripherals/src/at32f402_405_crm.c</FilePath>
             </File>
+            <File>
+              <FileName>at32f402_405_gpio.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>$$Device:AT32F402CBU7$Device/Firmware/Peripherals/src/at32f402_405_gpio.c</FilePath>
+            </File>
+            <File>
+              <FileName>at32f402_405_spi.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>$$Device:AT32F402CBU7$Device/Firmware/Peripherals/src/at32f402_405_spi.c</FilePath>
+            </File>
           </Files>
         </Group>
       </Groups>
