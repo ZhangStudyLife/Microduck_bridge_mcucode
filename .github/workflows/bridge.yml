@@ -1,0 +1,49 @@
+name: MicroDuck bridge
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  firmware:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install Arm compiler and Linux serial test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi libnewlib-arm-none-eabi python3-serial
+      - name: Check host protocol, build flash slots and simulate updates
+        run: |
+          export PATH=/usr/bin:$PATH
+          bash tools/ci.sh
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: MicroDuck-${{ github.sha }}
+          path: dist/gcc/
+          if-no-files-found: error
+          retention-days: 14
+  draft:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: firmware
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Prepare draft only for a matching version tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --name "MicroDuck-$GITHUB_SHA" --dir release
+          gh release create "$TAG" release/*.zip release/factory.hex release/manifest.json release/bridge.py release/NOTICE.txt release/串口协议.md release/SHA256SUMS --verify-tag --draft --title "MicroDuck $TAG" --generate-notes

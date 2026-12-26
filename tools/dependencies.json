@@ -1,0 +1,28 @@
+{
+  "archives": {
+    "AT32": {
+      "repo": "ArteryTek/AT32F402_405_Firmware_Library",
+      "rev": "b7892df432e2fded996626a4c9363a7ffba62171",
+      "sha256": "4c757e93d00fe52e74cc76dcb938faf78fbd94a43d87b3fc89f1e60d8ea790b2",
+      "include": [
+        "libraries/cmsis/cm4/device_support/",
+        "libraries/cmsis/cm4/core_support/",
+        "libraries/drivers/",
+        "LICENSE"
+      ]
+    },
+    "FreeRTOS-Kernel": {
+      "repo": "FreeRTOS/FreeRTOS-Kernel",
+      "rev": "89592801dd8b73329a7583719b7e3567b50910e5",
+      "sha256": "90e2bec0de0a4c67329a57e00be8444aa1151c52cff333833f796d01e9982741",
+      "include": [
+        "include/",
+        "portable/GCC/ARM_CM4F/",
+        "tasks.c",
+        "queue.c",
+        "list.c",
+        "LICENSE"
+      ]
+    }
+  }
+}
