@@ -1,6 +1,27 @@
 #include "bridge.h"
 #include "slots.h"
+#include "revision.h"
 volatile Status st;
+static TaskHandle_t control;
+void *volatile bridge_running;
+extern uint32_t _msp_floor[], _estack[];
+static volatile struct {
+    uint32_t magic, inverse;
+    FaultRecord record;
+} retained __attribute__((section(".fault")));
+FaultRecord previous_fault;
+enum { FAULT_MAGIC = 0x3146444d };
+
+static void init_diagnostics(void) {
+    if (retained.magic == FAULT_MAGIC && retained.inverse == ~retained.record.code)
+        previous_fault = retained.record;
+    retained.magic = 0;
+    /* Paint only the unused part of the linker-reserved MSP region.
+       The scheduler later resets MSP to the initial vector value. */
+    uintptr_t top = __get_MSP();
+    for (uintptr_t a = (uintptr_t)_msp_floor; a < top; a += 4)
+        *(volatile uint32_t *)a = 0xa5a5a5a5u;
+}
 volatile uint32_t imu_beat, motor_beat, host_beat;
 volatile uint32_t publish_hz = 100;
 volatile Stat acquire, dispatch, compute, total;
@@ -21,6 +42,12 @@ void vApplicationIdleHook(void) {
         st.stack_imu = uxTaskGetStackHighWaterMark(sensor) * sizeof(StackType_t);
         st.stack_servo = uxTaskGetStackHighWaterMark(servo) * sizeof(StackType_t);
         st.stack_host = uxTaskGetStackHighWaterMark(host) * sizeof(StackType_t);
+        st.stack_control = uxTaskGetStackHighWaterMark(control) * sizeof(StackType_t);
+        st.stack_idle = uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t);
+        uintptr_t a = (uintptr_t)_msp_floor;
+        while (a < (uintptr_t)_estack && *(volatile uint32_t *)a == 0xa5a5a5a5u)
+            a += 4;
+        st.stack_msp = a - (uintptr_t)_msp_floor;
     }
     __disable_irq();
     sleep_start = us();
@@ -30,13 +57,12 @@ void vApplicationIdleHook(void) {
     wake();
     __enable_irq();
 }
-static TaskHandle_t control;
 static volatile uint32_t guard_pending;
 static void monitor_running_task(void) {
     /* Only count actual execution at consecutive ticks. Waiting for an interrupt
        or sleeping between polls does not consume a task's CPU budget. */
     static uint32_t prev, beat, consecutive;
-    TaskHandle_t running = xTaskGetCurrentTaskHandle();
+    TaskHandle_t running = bridge_running;
     uint32_t bit = (running == sensor) ? STUCK_IMU : ((running == servo) ? STUCK_MOTOR : 0);
     uint32_t progress = (bit == STUCK_IMU) ? imu_beat : motor_beat;
     if (!bit || (st.fault & bit) || bit != prev || progress != beat)
@@ -70,19 +96,58 @@ void delay_us(uint32_t n) {
     }
 }
 void power_down(void) { GPIOB->clr = GPIO_PINS_12; }
-void fail(uint32_t code) {
+static void fault_reset(uint32_t code, const uint32_t *frame, TaskHandle_t task) {
     __disable_irq();
     power_down();
     st.fault = code;
+    retained.magic = 0;
+    volatile FaultRecord *r = &retained.record;
+    r->code = code;
+    r->revision = BUILD_REV;
+    r->slot = APP_SLOT;
+    r->task = !task ? 0 : task == sensor ? 1 : task == servo ? 2 : task == host ? 3 : task == control ? 4 : 5;
+    r->ticks = st.ticks;
+    r->msp = __get_MSP();
+    r->psp = __get_PSP();
+    r->cfsr = SCB->CFSR;
+    r->hfsr = SCB->HFSR;
+    r->bfar = SCB->BFAR;
+    r->mmfar = SCB->MMFAR;
+    r->pc = r->lr = 0;
+    /* Never dereference an invalid exception frame during fault handling. */
+    uintptr_t sp = (uintptr_t)frame;
+    if (sp >= 0x20000000u && sp <= (uintptr_t)_estack - 32 && !(sp & 3u) &&
+        !(r->cfsr & (SCB_CFSR_STKERR_Msk | SCB_CFSR_MSTKERR_Msk))) {
+        r->pc = frame[6];
+        r->lr = frame[5];
+    }
+    r->stack_imu = st.stack_imu;
+    r->stack_servo = st.stack_servo;
+    r->stack_host = st.stack_host;
+    r->stack_control = st.stack_control;
+    r->stack_idle = st.stack_idle;
+    r->stack_msp = st.stack_msp;
+    retained.inverse = ~code;
+    __DMB();
+    retained.magic = FAULT_MAGIC;
     __DSB();
     NVIC_SystemReset();
 }
+void fail(uint32_t code) { fault_reset(code, NULL, bridge_running); }
 void NMI_Handler(void) { fail(0xC10C); }
-void HardFault_Handler(void) { fail(0xF0000000 | SCB->CFSR); }
+__attribute__((used)) static void hard_fault(const uint32_t *frame) {
+    fault_reset(0xF0000000 | SCB->CFSR, frame, bridge_running);
+}
+__attribute__((naked)) void HardFault_Handler(void) {
+    __asm volatile("tst lr, #4\n"
+                   "ite eq\n"
+                   "mrseq r0, msp\n"
+                   "mrsne r0, psp\n"
+                   "b hard_fault");
+}
 void vApplicationStackOverflowHook(TaskHandle_t x, char *n) {
-    (void)x;
     (void)n;
-    fail(0xf001);
+    fault_reset(0xf001, NULL, x);
 }
 static void clocks(void) {
     CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
@@ -202,6 +267,7 @@ static void supervise(void *p) {
     }
 }
 int main(void) {
+    init_diagnostics();
     st.boot = 1;
     __enable_irq();
     clocks();

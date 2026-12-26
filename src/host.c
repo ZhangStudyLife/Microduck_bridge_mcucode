@@ -437,6 +437,13 @@ static void read_info(void) {
         uint32_t image[] = {h->board, h->addr, h->size, h->crc, h->generation, h->confirmed};
         memcpy(payload + n, image, sizeof(image));
         n += sizeof(image);
+    } else if (op == 11) {
+        uint32_t diag[] = {1, uart.rx_overruns, st.stack_control, st.stack_idle, st.stack_msp};
+        _Static_assert(2 + sizeof(diag) + sizeof(previous_fault) <= sizeof(payload), "diagnostic size");
+        memcpy(payload + n, diag, sizeof(diag));
+        n += sizeof(diag);
+        memcpy(payload + n, &previous_fault, sizeof(previous_fault));
+        n += sizeof(previous_fault);
     } else
         payload[1] = 1;
     waiting = pack(reply_buf, 0x11, seq, payload, n);

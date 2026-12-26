@@ -32,7 +32,16 @@ def check_gcc_inputs():
         symbols = subprocess.check_output(["arm-none-eabi-nm", elf], text=True)
         reset = next(line.split()[0] for line in symbols.splitlines() if line.endswith(" Reset_Handler"))
         assert pc == (int(reset, 16) | 1)
-    print("GNU Arm objects, ELF vectors, MSP, reset entry and slot layout OK")
+        addresses = {s[2]: int(s[0], 16) for line in symbols.splitlines() if len(s := line.split()) == 3}
+        assert addresses["_ebss"] <= 0x20010000 < addresses["_msp_floor"] == sp - 4096
+        if slot != "boot":
+            assert addresses["retained"] == 0x20010000
+            assert ".fault" in header and "CONTENTS" not in header.split(".fault", 1)[1].splitlines()[1]
+            for index, name in [(3, "HardFault_Handler"), (16 + 59, "DMA2_Channel4_IRQHandler")]:
+                handler = addresses[name]
+                assert handler != addresses["Default_Handler"]
+                assert struct.unpack_from("<I", image, 4 * index)[0] == (handler | 1)
+    print("GNU Arm objects, ELF vectors, fault SRAM, MSP, reset entry and slot layout OK")
 
 
 def verify_hex(path):

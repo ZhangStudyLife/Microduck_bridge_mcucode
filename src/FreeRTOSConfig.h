@@ -1,6 +1,8 @@
 #pragma once
 #include <stdint.h>
 void fail(uint32_t code);
+extern void *volatile bridge_running;
+#define traceTASK_SWITCHED_IN() (bridge_running = pxCurrentTCB)
 #define configUSE_PREEMPTION 1
 #define configUSE_TIME_SLICING 0
 #define configUSE_IDLE_HOOK 1

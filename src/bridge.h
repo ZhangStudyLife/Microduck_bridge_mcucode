@@ -29,11 +29,17 @@ static inline void record(volatile Stat *p, uint32_t ticks) {
 typedef struct {
     uint32_t fault, boot, clock, clock_source, hext_cycles, ticks, last_us, busy_permil;
     uint32_t stack_imu, stack_servo, stack_host;
+    uint32_t stack_control, stack_idle, stack_msp;
     uint32_t id, samples, edges, missed, overruns, dma_err, bad_config, clip, stalls;
     uint32_t period_min, period_max, calibrated, cal_bad, valid, health, sample_us;
     float bias[3], g[3], a[3], q[4], temp;
 } Status;
 extern volatile Status st;
+typedef struct {
+    uint32_t code, revision, slot, task, ticks, pc, lr, msp, psp, cfsr, hfsr, bfar, mmfar;
+    uint32_t stack_imu, stack_servo, stack_host, stack_control, stack_idle, stack_msp;
+} FaultRecord;
+extern FaultRecord previous_fault;
 extern volatile uint32_t publish_hz;
 extern volatile Stat acquire, dispatch, compute, total;
 void host_send(void);

@@ -122,6 +122,16 @@ def prepare():
         )
         if "LENGTH = 0x117f0" not in ld or f"LENGTH = {kb}K" not in ld:
             raise ValueError("linker layout")
+        # Same retained area for A/B. Boot clears only its own .bss.
+        layout = """
+  ASSERT(_ebss <= 0x20010000, "RAM overlaps retained fault record")
+  .fault 0x20010000 (NOLOAD) : { KEEP(*(.fault)) } >RAM
+  _msp_floor = _estack - _Min_Stack_Size;
+  ASSERT(ADDR(.fault) + SIZEOF(.fault) <= _msp_floor, "fault record overlaps MSP")
+"""
+        ld = ld.replace("  ._user_heap_stack :", layout + "  ._user_heap_stack :")
+        if "_msp_floor =" not in ld:
+            raise ValueError("retained SRAM layout")
         output(GEN / f"{slot}.ld", ld)
 
 
