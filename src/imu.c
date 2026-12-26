@@ -38,20 +38,11 @@ static void quiesce(void) {
     st.boot = 2;
     ulTaskNotifyTake(pdTRUE, 0);
 }
-static void init(void) {
+/* gpio_init writes the entire OMODE register. Configure fixed pins once,
+   before any servo transmission, also when the IMU needs repeated resets. */
+static void init_pins(void) {
     gpio_init_type gpio;
-    spi_init_type spi;
-    dma_init_type dma;
-    exint_init_type ext;
     crm_periph_clock_enable(CRM_GPIOA_PERIPH_CLOCK, TRUE);
-    crm_periph_clock_enable(CRM_SPI1_PERIPH_CLOCK, TRUE);
-    crm_periph_clock_enable(CRM_DMA1_PERIPH_CLOCK, TRUE);
-    crm_periph_clock_enable(CRM_SCFG_PERIPH_CLOCK, TRUE);
-    quiesce();
-    spi_i2s_reset(SPI1);
-    dma_reset(DMA1_CHANNEL1);
-    dma_reset(DMA1_CHANNEL2);
-    imu_error = 0;
     gpio_default_para_init(&gpio);
     CS_H();
     gpio.gpio_pins = GPIO_PINS_4;
@@ -68,6 +59,19 @@ static void init(void) {
     gpio.gpio_mode = GPIO_MODE_INPUT;
     gpio.gpio_pull = GPIO_PULL_DOWN;
     gpio_init(GPIOB, &gpio);
+}
+static void init(void) {
+    spi_init_type spi;
+    dma_init_type dma;
+    exint_init_type ext;
+    crm_periph_clock_enable(CRM_SPI1_PERIPH_CLOCK, TRUE);
+    crm_periph_clock_enable(CRM_DMA1_PERIPH_CLOCK, TRUE);
+    crm_periph_clock_enable(CRM_SCFG_PERIPH_CLOCK, TRUE);
+    quiesce();
+    spi_i2s_reset(SPI1);
+    dma_reset(DMA1_CHANNEL1);
+    dma_reset(DMA1_CHANNEL2);
+    imu_error = 0;
     spi_default_para_init(&spi);
     spi.master_slave_mode = SPI_MODE_MASTER;
     spi.mclk_freq_division = SPI_MCLK_DIV_32;
@@ -199,6 +203,7 @@ unsigned imu_request(unsigned op) {
 void sensor_task(void *arg) {
     (void)arg;
     sensor = xTaskGetCurrentTaskHandle();
+    init_pins();
     Tilt_Reset();
     Cal_Init();
     Cal_Load();

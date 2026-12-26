@@ -42,6 +42,7 @@ volatile struct {
     uint32_t low_at_tx[3], idle_high[3], released_high[3], tx_remaining[3];
 } run;
 static volatile uint32_t until, alive, abort_now;
+static volatile unsigned timer_armed;
 volatile uint32_t bus_disabled;
 static uint8_t rxbuf[3][28];
 static volatile uint32_t start[3], sw[3], end[3], active[3];
@@ -62,12 +63,18 @@ unsigned motor_submit(const uint8_t *payload, unsigned len, uint32_t seq, uint32
     unsigned status = drive_parse(&queued, payload, len, owner, seq, accepted_seq, now);
     if (status)
         return status;
-    if (owner != drive_owner || abort_now)
+    /* The motor task can close the session during parsing. Publish the ticket
+       in the same critical section as the final check. */
+    taskENTER_CRITICAL();
+    if (owner != drive_owner || abort_now || run.state != 1) {
+        taskEXIT_CRITICAL();
         return DRIVE_ABORTED;
+    }
     queued.with_imu = with_imu;
     accepted_seq = seq;
     __DMB();
     queued_seq = seq;
+    taskEXIT_CRITICAL();
     xTaskNotifyGive(servo);
     return DRIVE_OK;
 }
@@ -177,9 +184,19 @@ static void stop(uint32_t err) {
     }
     power_down();
 }
+static void close_drive(void) {
+    drive_owner = 0;
+    if (queued_seq)
+        host_drive_reply(queued_seq, DRIVE_ABORTED, queued.accepted_us, 0, NULL, 0, queued.with_imu);
+    queued_seq = 0;
+    live.count = 0;
+}
 void motor_quarantine(void) {
     stop(16);
+    taskENTER_CRITICAL();
+    timer_armed = 0;
     TMR2->iden &= ~TMR_C1_INT;
+    taskEXIT_CRITICAL();
     for (unsigned j = 0; j < 3; j++) {
         const Bus *p = &b[j];
         NVIC_DisableIRQ(p->irq);
@@ -193,14 +210,17 @@ void motor_quarantine(void) {
     }
     run.stop_reason = 16;
     run.state = 2;
+    close_drive();
 }
 unsigned motor_state(void) { return run.state == 1 || requested_seconds != 0; }
 unsigned motor_request(unsigned seconds, uint32_t owner) {
-    if ((seconds > 180 && (seconds != STREAM_SESSION || !owner)) || (st.fault & STUCK_MOTOR))
+    if (seconds > 180 && (seconds != STREAM_SESSION || !owner))
         return 1;
     taskENTER_CRITICAL();
     unsigned result = 0;
-    if (!seconds) {
+    if (st.fault & STUCK_MOTOR)
+        result = 1;
+    else if (!seconds) {
         requested_seconds = 0;
         stop(2);
     } else if (motor_state())
@@ -210,6 +230,8 @@ unsigned motor_request(unsigned seconds, uint32_t owner) {
         requested_seconds = seconds;
     }
     taskEXIT_CRITICAL();
+    if (seconds && !result)
+        xTaskNotifyGive(servo);
     return result;
 }
 void motor_watchdog(void) {
@@ -230,7 +252,10 @@ static void setup(int j, int on) {
         p->u->ctrl1 = 0;
         p->tx->ctrl = 0;
         p->rx->ctrl = 0;
-        gpio_init(p->g, &io);
+        /* Isolation can race another bus's TX ISR. Input mode does not
+           require rewriting OMODE, which gpio_init would do. */
+        p->g->cfgr &= ~(3u << (2 * p->pin));
+        p->g->pull &= ~(3u << (2 * p->pin));
         return;
     }
     usart_reset(p->u);
@@ -278,9 +303,21 @@ static void isolate(int j) {
     bus_disabled |= 1u << j;
     setup(j, 0);
 }
+/* PA8 and PA9 share OMODE. Priority-2 TX interrupts bypass BASEPRI.
+   Mask only the register RMW, including task-side release on errors. */
+static inline void set_open_drain(const Bus *p, bool open) {
+    uint32_t mask = 1u << p->pin;
+    uint32_t saved = __get_PRIMASK();
+    __disable_irq();
+    if (open)
+        p->g->omode |= mask;
+    else
+        p->g->omode &= ~mask;
+    __set_PRIMASK(saved);
+}
 static inline void release(int j) {
     const Bus *p = b + j;
-    p->g->omode |= 1u << p->pin;
+    set_open_drain(p, true);
     p->u->ctrl1 = (1u << 13) | (1u << 2);
     p->tx->ctrl_bit.chen = 0;
     sw[j] = cyc();
@@ -331,7 +368,7 @@ static int launch(int j, unsigned id) {
     __DMB();
     p->rx->ctrl_bit.chen = 1;
     start[j] = cyc();
-    p->g->omode &= ~(1u << p->pin);
+    set_open_drain(p, false);
     delay_us(2);
     if (!(p->g->idt & (1u << p->pin))) {
         release(j);
@@ -454,8 +491,6 @@ static void check_frame(int j, unsigned id, int scanning) {
 volatile struct {
     uint32_t submitted, valid, invalid, skipped, peak_us, last_us;
 } bus_diag[3];
-static volatile unsigned timer_armed;
-
 void TMR2_GLOBAL_IRQHandler(void) {
     unsigned pending = TMR2->ists & TMR2->iden;
     if (pending & TMR_C2_FLAG)
@@ -625,6 +660,7 @@ static int idle_mark(int j) {
     uint32_t mask = 1u << p->pin;
     p->u->ctrl1 = (1u << 13) | (1u << 3);
     delay_us(4);
+    uint32_t saved = __get_PRIMASK();
     __disable_irq();
     p->g->omode &= ~mask;
     __DSB();
@@ -632,7 +668,7 @@ static int idle_mark(int j) {
         __NOP();
     int high = (p->g->idt & mask) != 0;
     p->g->omode |= mask;
-    __enable_irq();
+    __set_PRIMASK(saved);
     p->u->ctrl1 = (1u << 13) | (1u << 2);
     run.idle_high[j] = high;
     delay_us(20);
@@ -740,11 +776,7 @@ static void session(unsigned seconds) {
             publish_round(found, n, periodic);
         record(&round_cost, cyc() - round_start);
     }
-    drive_owner = 0;
-    if (queued_seq)
-        host_drive_reply(queued_seq, DRIVE_ABORTED, queued.accepted_us, 0, NULL, 0, queued.with_imu);
-    queued_seq = 0;
-    live.count = 0;
+    close_drive();
     run.finished_us = us();
     for (int j = 0; j < 3; j++)
         setup(j, 0);
@@ -773,7 +805,7 @@ void motor_task(void *p) {
             requested_seconds = 0;
             session(seconds);
         }
-        vTaskDelay(5);
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     }
 }
 
