@@ -17,6 +17,16 @@ unsigned transact(uint32_t now, uint32_t baud, const uint8_t *data, unsigned len
     int op = 0;
     for (unsigned k = 0; k < len; k++) {
         op = parse(&parser, data[k], now);
+        if (op == LINK_CONTROL) {
+            uint32_t seq, token;
+            memcpy(&seq, parser.buf + 4, 4);
+            memcpy(&token, parser.buf + 16, 4);
+            if (!token || token != state.hello_seq || parser.buf[12] != 0)
+                return 0;
+            state.hello_seq = 0;
+            uint32_t status[34] = {BRIDGE_MODEL, 0, 0, 100};
+            return pack(out, 0x39, seq, status, sizeof(status));
+        }
         if (op == LINK_SAMPLE) {
             uint32_t seq, age = 420;
             float q[] = {1, 0, 0, 0}, g[] = {0, 0, 90}, a[] = {0, 0, 1};

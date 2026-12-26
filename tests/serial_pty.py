@@ -71,6 +71,7 @@ with serial.Serial(os.ttyname(slave), 115200, timeout=0.005, write_timeout=0.2, 
             and not info["imu_valid"]
         )
         for baud in RATES:
+            assert link.control()["rate_hz"] == 100
             info = link.change_baud(baud, info)
             assert info["baud"] == baud and info["phase"] == 0
         missing[7] = 3
@@ -85,6 +86,7 @@ with serial.Serial(os.ttyname(slave), 115200, timeout=0.005, write_timeout=0.2, 
         assert link.discover()["baud"] == 3000000
         sample = link.latest((1, 0, 0, 0), timeout=0.10)
         assert sample["body"]["projected_gravity"] == [0, 0, -1] and sample["age_at_tx_us"] == 420
+        assert sample["roundtrip_us"] > 0
         assert not faults
         print(
             "Linux PTY: slowest scan, IMU offline discovery, 8 rates, lost prepare/commit, noisy split replies OK"

@@ -264,6 +264,9 @@ class Link:
     def change_baud(self, baud, info):
         if baud not in info["supported"]:
             raise ValueError("unsupported rate")
+        # Control commands consume a HELLO nonce and even an unused one expires after 500 ms.
+        # Always start PREPARE with an independent, fresh handshake.
+        info = self.hello()
         if info["servo_power"]:
             raise ValueError("disable servo power before switching")
         if baud == info["baud"]:
@@ -295,9 +298,9 @@ class Link:
     def latest(self, mount=None, timeout=0.010):
         """One request per policy tick. Never serve a cache after an IMU error."""
         nonce = secrets.randbits(32) or 1
-        start = time.monotonic_ns()
+        start = time.perf_counter_ns()
         raw = self.exchange(0x3A, nonce, struct.pack("<I", BOARD), timeout)
-        elapsed = (time.monotonic_ns() - start) // 1000
+        elapsed = (time.perf_counter_ns() - start) // 1000
         if len(raw) != 54:
             raise ValueError("bad observation packet")
         seq, age = struct.unpack_from("<II", raw, 46)
@@ -401,7 +404,7 @@ class Link:
             raise ValueError("expected 50/100 Hz for up to 600 seconds")
         before = self.control()
         period = 1000000000 // hz
-        due = time.monotonic_ns()
+        due = time.perf_counter_ns()
         end = due + round(seconds * 1e9)
         rtt = []
         age = []
@@ -409,10 +412,10 @@ class Link:
         failed = skipped = stale = uncalibrated = 0
         previous = None
         while due < end:
-            delay = due - time.monotonic_ns()
+            delay = due - time.perf_counter_ns()
             if delay > 0:
                 time.sleep(delay / 1e9)
-            now = time.monotonic_ns()
+            now = time.perf_counter_ns()
             if now - due >= period:
                 n = (min(now, end) - due) // period
                 skipped += n
