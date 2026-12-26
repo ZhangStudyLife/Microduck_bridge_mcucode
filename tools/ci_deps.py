@@ -1,4 +1,4 @@
-"""Fetch locked build inputs for both Keil and GNU Arm."""
+"""Fetch locked build inputs for GNU Arm."""
 
 import hashlib
 import io

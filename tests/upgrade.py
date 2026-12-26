@@ -9,7 +9,8 @@ from pathlib import Path
 from release_test import verify_hex
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from bridge import BOARD, Link, frame, load_images
+from images import BOARD, load_images
+from reference import Link, frame
 
 lib = c.CDLL("./build/boot_peer.so")
 lib.boot_byte.argtypes = (c.c_uint8, c.c_uint32, c.c_void_p)

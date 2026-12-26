@@ -1,4 +1,4 @@
-"""Build the same Boot/A/B source list for GNU Arm and prepare the pinned Keil inputs."""
+"""Build the bootloader and two application slots using GNU Arm."""
 
 import argparse
 import hashlib
@@ -101,20 +101,17 @@ def prepare():
         if not re.search(r"#define VECT_TAB_OFFSET\s+" + hex(org - 0x8000000) + r"\b", system):
             raise ValueError("VTOR offset")
         output(GEN / f"system_{slot}.c", system)
-        for env in ("gcc", "mdk"):
-            v = (DEV / f"startup/{env}/startup_at32f402_405.s").read_text()
-            if env == "mdk":
-                v = v.replace("Stack_Size      EQU     0x00000400", "Stack_Size      EQU     0x00001000")
-            # Reserved exception vector words 7..10 identify the actual linked image.
-            words = iter(
-                [0x4C42444D if slot == "boot" else 0x3142444D, version(), int(revision()[:8], 16), org]
-            )
-            v, n = re.subn(
-                r"(?m)^([ \t]*(?:\.word|DCD)[ \t]+)0\b", lambda m: m[1] + hex(next(words)), v, count=4
-            )
-            if n != 4:
-                raise ValueError("expected four reserved vector words")
-            output(GEN / f"startup_{slot}_{env}.s", v)
+        v = (DEV / "startup/gcc/startup_at32f402_405.s").read_text()
+        # Reserved exception vector words 7..10 identify the actual linked image.
+        words = iter(
+            [0x4C42444D if slot == "boot" else 0x3142444D, version(), int(revision()[:8], 16), org]
+        )
+        v, n = re.subn(
+            r"(?m)^([ \t]*\.word[ \t]+)0\b", lambda m: m[1] + hex(next(words)), v, count=4
+        )
+        if n != 4:
+            raise ValueError("expected four reserved vector words")
+        output(GEN / f"startup_{slot}_gcc.s", v)
         ld = (DEV / "startup/gcc/linker/AT32F402xB_FLASH.ld").read_text()
         ld = re.sub(r"(?m)^_estack\s*=.*?;", "_estack = 0x200117f0;", ld)
         ld = re.sub(r"(?m)^_Min_Heap_Size\s*=.*?;", "_Min_Heap_Size = 0;", ld)
@@ -126,20 +123,6 @@ def prepare():
         if "LENGTH = 0x117f0" not in ld or f"LENGTH = {kb}K" not in ld:
             raise ValueError("linker layout")
         output(GEN / f"{slot}.ld", ld)
-        output(
-            GEN / f"{slot}.sct",
-            f"""LR_FLASH 0x{org:08x} 0x{kb * 1024:x} {{
-  ER_FLASH 0x{org:08x} 0x{kb * 1024:x} {{
-    *.o (RESET, +First)
-    *(InRoot$$Sections)
-    .ANY (+RO)
-  }}
-  RW_RAM 0x20000000 0x117f0 {{
-    .ANY (+RW +ZI)
-  }}
-}}
-""",
-        )
 
 
 def build(slot):

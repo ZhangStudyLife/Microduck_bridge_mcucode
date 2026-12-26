@@ -6,9 +6,9 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
-from bridge import BOARD, Link
-from bridge import target as s288_target
-from bridge import (
+from reference import BOARD, Link
+from reference import target as s288_target
+from reference import (
     body_observation,
     decode_group,
     decode_motors,
@@ -171,7 +171,7 @@ for i in (1, 2):
 assert peer.types == [0x42, 0x44, 0x42, 0x44] and client.receipt_reads == 2
 print("combined 15-motor + IMU ACK, uint32 clock wrap and read-only receipt retry passed")
 
-from bridge import stop_detail
+from reference import stop_detail
 
 assert "bus 1 ID 10" in stop_detail(
     5, [dict(bus=1, id=10, shell=50, winding=28, voltage=11.5, error=0, warning=0)]

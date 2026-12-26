@@ -14,7 +14,7 @@ from pathlib import Path
 import serial
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from bridge import RATES, Link, frame
+from reference import RATES, Link, frame
 
 from build import version
 

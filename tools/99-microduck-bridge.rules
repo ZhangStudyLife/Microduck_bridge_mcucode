@@ -1,2 +1,0 @@
-# Radxa ZERO 3W, UART5 M1 (header 32/33). No power-on or service activation.
-SUBSYSTEM=="tty", KERNEL=="ttyS5", KERNELS=="fe690000.serial", OWNER="radxa", GROUP="dialout", MODE="0660", SYMLINK+="microduck-bridge"

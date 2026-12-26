@@ -4,13 +4,11 @@ import hashlib
 import json
 import os
 import struct
-import subprocess
-import sys
 import zipfile
 import zlib
 from pathlib import Path
 
-from bridge import BOARD, validate_image
+from images import BOARD, validate_image
 
 from build import REGIONS, revision, version
 
@@ -35,9 +33,7 @@ def factory_hex(data):
 
 
 def main():
-    tool = sys.argv[1] if len(sys.argv) > 1 else "gcc"
-    if tool not in ["gcc", "keil"]:
-        raise ValueError(tool)
+    tool = "gcc"
     ver = version()
     tag = f"v{ver >> 16}.{(ver >> 8) & 255}.{ver & 255}"
     if os.getenv("GITHUB_REF_TYPE") == "tag" and os.getenv("GITHUB_REF_NAME") != tag:
@@ -46,20 +42,12 @@ def main():
     contents = {}
     dest = Path("dist") / tool
     dest.mkdir(exist_ok=True, parents=True)
-    if tool == "keil":
-        fromelf = os.getenv("FROMELF", "C:/Keil/ARM/ARMCLANG/bin/fromelf.exe")
     for k, (base, kb) in REGIONS.items():
-        if tool == "keil":
-            img = dest / (k + ".bin")
-            subprocess.run(
-                [fromelf, "--bin", "--output", img, Path("objects") / k / "bridge.axf"], check=True
-            )
-        else:
-            img = Path("build") / k / "bridge.bin"
+        img = Path("build") / k / "bridge.bin"
         data = img.read_bytes()
         data += b"\xff" * (-len(data) % 4)
         validate_image(data, base, kb * 1024, tag, revision())
-        if tool == "gcc" and json.loads(img.with_name("build.json").read_text())["sha256"] != sha(data):
+        if json.loads(img.with_name("build.json").read_text())["sha256"] != sha(data):
             raise ValueError("rebuild " + k)
         manifest["images"][k] = dict(
             base=base, size=len(data), free=kb * 1024 - len(data), sha256=sha(data)
@@ -100,10 +88,9 @@ def main():
     ]
     notice.write_bytes(("\n\n".join(sections) + "\n").encode())
     files = [archive, dest / "factory.hex", dest / "manifest.json", notice]
-    for name in ["tools/bridge.py", "tools/bench_s288.py", "tools/99-microduck-bridge.rules", "docs/串口协议.md", "docs/瑞莎联调.md"]:
-        target = dest / Path(name).name
-        target.write_bytes(Path(name).read_bytes())
-        files.append(target)
+    protocol = dest / "串口协议.md"
+    protocol.write_bytes(Path("docs/串口协议.md").read_text(encoding="utf-8").encode())
+    files.append(protocol)
     (dest / "SHA256SUMS").write_text("".join(f"{sha(f.read_bytes())}  {f.name}\n" for f in files))
     print(archive, manifest)
 
