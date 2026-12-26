@@ -41,7 +41,7 @@ bridgectl sample
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
 bridgectl stop
-bridgectl upgrade MicroDuck-v0.5.1-gcc.ota.zip --apply
+bridgectl upgrade MicroDuck-v0.5.2-gcc.ota.zip --apply
 bridgectl version
 ```
 
