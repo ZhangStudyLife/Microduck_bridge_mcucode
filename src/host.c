@@ -319,8 +319,8 @@ static void control_request(void) {
                         tilt_adaptive};
     waiting = pack(reply_buf, 0x39, seq, state, sizeof(state));
 }
-/* Read-only compatibility with the earlier diagnostic client. */
-static void legacy_info(void) {
+/* Read-only IMU and current image diagnostics. */
+static void read_info(void) {
     uint32_t seq;
     memcpy(&seq, parser.buf + 4, 4);
     uint8_t op = parser.buf[8], payload[134] = {op, 0};
@@ -389,6 +389,12 @@ static void legacy_info(void) {
         cal.flags = (cal.flags & 2) | st.calibrated;
         memcpy(payload + n, &cal, sizeof(cal));
         n += sizeof(cal);
+    } else if (op == 10) {
+        /* Boot already checked the image. Never scan 56 KiB in the serial task. */
+        const Header *h = (const Header *)(APP_SLOT == SLOT_A ? META_A : META_B);
+        uint32_t image[] = {h->board, h->addr, h->size, h->crc, h->generation, h->confirmed};
+        memcpy(payload + n, image, sizeof(image));
+        n += sizeof(image);
     } else
         payload[1] = 1;
     waiting = pack(reply_buf, 0x11, seq, payload, n);
@@ -439,7 +445,7 @@ static void ingest(uint8_t c) {
     }
     if (op == LINK_LEGACY) {
         if (link.phase == LINK_STABLE)
-            legacy_info();
+            read_info();
         return;
     }
     if (op == LINK_SAMPLE) {

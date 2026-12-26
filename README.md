@@ -41,11 +41,11 @@ bridgectl sample
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
 bridgectl stop
-bridgectl upgrade MicroDuck-v0.5.0-gcc.ota.zip --apply
+bridgectl upgrade MicroDuck-v0.5.1-gcc.ota.zip --apply
 bridgectl version
 ```
 
-升级器先检查镜像，随后切到 115200 写非活动槽。试启动后核对版本、提交、槽位、IMU 和故障状态，确认后再次复位。以新版本、代次递增和 `confirmed=true` 为成功依据。中断后先查版本，未确认的候选在下次启动时回退。哈希和 CRC 用于检错，串口没有固件签名认证。
+升级器先检查镜像，随后切到 115200 写非活动槽。试启动后核对版本、提交、槽位、镜像大小与 CRC32、IMU 和故障状态，确认后再次复位。以新版本、代次递增和 `confirmed=true` 为成功依据。中断后先查版本，未确认的候选在下次启动时回退。哈希和 CRC 用于检错，串口没有固件签名认证。
 
 ## 构建和发布
 

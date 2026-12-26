@@ -2,7 +2,7 @@
 #include "protocol.h"
 #define BRIDGE_MODEL 0x3142444du /* MDB1 */
 #define WIRE_VERSION 0x00010003u
-#define FIRMWARE_VERSION 0x00000500u
+#define FIRMWARE_VERSION 0x00000501u
 #define DEFAULT_BAUD 3000000u
 #define BAUD_COUNT 8u
 /* HELLO is independent of clock sync, streaming and IMU health. */
