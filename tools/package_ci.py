@@ -88,7 +88,7 @@ def main():
     ]
     notice.write_bytes(("\n\n".join(sections) + "\n").encode())
     files = [archive, dest / "factory.hex", dest / "manifest.json", notice]
-    protocol = dest / "串口协议.md"
+    protocol = dest / "protocol.md"
     protocol.write_bytes(Path("docs/串口协议.md").read_text(encoding="utf-8").encode())
     files.append(protocol)
     (dest / "SHA256SUMS").write_text("".join(f"{sha(f.read_bytes())}  {f.name}\n" for f in files))

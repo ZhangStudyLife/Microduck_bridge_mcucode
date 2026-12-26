@@ -48,6 +48,9 @@ jobs:
           gh run download "$GITHUB_RUN_ID" --name "MicroDuck-$GITHUB_SHA" --dir release
           cd release
           sha256sum --check SHA256SUMS
-          gh release create "$TAG" ./*.ota.zip factory.hex manifest.json NOTICE.txt 串口协议.md SHA256SUMS \
+          gh release create "$TAG" ./*.ota.zip factory.hex manifest.json NOTICE.txt protocol.md SHA256SUMS \
             --verify-tag --title "MicroDuck Bridge $TAG" \
             --notes "GCC · AT32F402CBU7 · MDB1. 首次 SWD 烧录用 factory.hex。串口升级只用 .ota.zip，先校验 SHA256SUMS，运行 bridgectl upgrade 文件名 --apply。详见仓库 README。"
+          gh release download "$TAG" --dir ../downloaded
+          cd ../downloaded
+          sha256sum --check SHA256SUMS

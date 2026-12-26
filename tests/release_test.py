@@ -62,8 +62,11 @@ def verify_hex(path):
 def check(path):
     check_gcc_inputs()
     meta = json.loads((path / "manifest.json").read_text())
-    for line in (path / "SHA256SUMS").read_text().splitlines():
+    lines = (path / "SHA256SUMS").read_text().splitlines()
+    assert "protocol.md" in {line.split("  ", 1)[1] for line in lines}
+    for line in lines:
         checksum, name = line.split("  ", 1)
+        assert name.isascii() and name == Path(name).name
         assert hashlib.sha256((path / name).read_bytes()).hexdigest() == checksum
     archive = path / f"MicroDuck-{meta['firmware']}-{meta['compiler']}.ota.zip"
     m, images = image_format.load_images(archive)
