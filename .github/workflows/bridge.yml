@@ -46,4 +46,4 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           gh run download "$GITHUB_RUN_ID" --name "MicroDuck-$GITHUB_SHA" --dir release
-          gh release create "$TAG" release/*.zip release/factory.hex release/manifest.json release/bridge.py release/NOTICE.txt release/串口协议.md release/SHA256SUMS --verify-tag --draft --title "MicroDuck $TAG" --generate-notes
+          gh release create "$TAG" release/*.zip release/factory.hex release/manifest.json release/bridge.py release/bench_s288.py release/NOTICE.txt release/99-microduck-bridge.rules release/串口协议.md release/瑞莎联调.md release/SHA256SUMS --verify-tag --draft --title "MicroDuck $TAG" --generate-notes

@@ -14,6 +14,8 @@ gcc "${cflags[@]}" tests/link_unit.c src/protocol.c src/link.c -o build/link_uni
 gcc "${cflags[@]}" -shared -fPIC tests/link_peer.c src/protocol.c src/link.c -o build/link_peer.so
 python3 tests/serial_pty.py
 python3 tests/telemetry.py
+gcc "${cflags[@]}" tests/drive.c src/drive.c src/protocol.c -lm -o build/drive_test
+./build/drive_test
 gcc "${cflags[@]}" -DIMU_TEST -Iota tests/attitude.c src/tilt.c src/calibration.c src/parameters.c src/protocol.c -lm -o build/attitude
 ./build/attitude
 python3 tools/build.py

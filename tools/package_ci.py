@@ -100,7 +100,7 @@ def main():
     ]
     notice.write_bytes(("\n\n".join(sections) + "\n").encode())
     files = [archive, dest / "factory.hex", dest / "manifest.json", notice]
-    for name in ["tools/bridge.py", "docs/串口协议.md"]:
+    for name in ["tools/bridge.py", "tools/bench_s288.py", "tools/99-microduck-bridge.rules", "docs/串口协议.md", "docs/瑞莎联调.md"]:
         target = dest / Path(name).name
         target.write_bytes(Path(name).read_bytes())
         files.append(target)

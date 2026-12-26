@@ -99,8 +99,9 @@ static void clocks(void) {
     crm_periph_clock_enable(CRM_PWC_PERIPH_CLOCK, TRUE);
     pwc_ldo_output_voltage_set(PWC_LDO_OUTPUT_1V3);
     uint32_t start = cyc();
+    /* Allow 100 ms at the reset clock before falling back to HICK. */
     crm_clock_source_enable(CRM_CLOCK_SOURCE_HEXT, TRUE);
-    while (crm_flag_get(CRM_HEXT_STABLE_FLAG) != SET && cyc() - start < 400000u) {
+    while (crm_flag_get(CRM_HEXT_STABLE_FLAG) != SET && cyc() - start < 800000u) {
     }
     st.hext_cycles = cyc() - start;
     st.clock_source = crm_flag_get(CRM_HEXT_STABLE_FLAG) == SET;

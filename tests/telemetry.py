@@ -6,6 +6,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
+from bridge import BOARD, Link
+from bridge import target as s288_target
 from bridge import (
     body_observation,
     decode_group,
@@ -99,3 +101,79 @@ except ValueError:
 else:
     raise AssertionError("unobservable mounting accepted")
 print("two-pose mounting: 24 orientations and degenerate input OK")
+
+assert (
+    s288_target(1, 10, 0.81, 0.98, 0.025, velocity_rad_s=2.0, torque_nm=0.04).hex()
+    == "1a2400eb002e9612000f002600"
+)
+assert (
+    s288_target(3, 10, -1.61, 1.95, 0.01, velocity_rad_s=-1.74, torque_nm=-0.07).hex()
+    == "3ac2ff34ff610edbff1e000f00"
+)
+for key in ((0, 1, 0), (1, 15, 0), (1, 1, float("nan"))):
+    try:
+        s288_target(*key, 1.0, 0.0)
+    except ValueError:
+        continue
+    raise AssertionError("invalid axis or position")
+
+
+# A drive receipt can be re-read after a lost response. The target must be sent once.
+class ReceiptPeer:
+    baudrate = 3000000
+
+    def __init__(self):
+        self.types = []
+        self.data = bytearray()
+
+    @property
+    def in_waiting(self):
+        return len(self.data)
+
+    def read(self, n):
+        if not self.data:
+            raise TimeoutError("lost")
+        answer = self.data[:n]
+        del self.data[:n]
+        return answer
+
+    def write(self, packet):
+        op = packet[2]
+        self.types.append(op)
+        n = int.from_bytes(packet[4:8], "little")
+        if op == 0x44:
+            assert struct.unpack_from("<II", packet, 8) == (BOARD, 42)
+            header = struct.pack("<BIIIBB", 0, 0xFFFFFFE0, 0xFFFFFFF0, 186, 1, 15)
+            nodes = b"".join(
+                struct.pack("<BBBHhi", 16 + i, 1, 24, 3000 + i, -2, -50000 - i) for i in range(15)
+            )
+            sensor = struct.pack(
+                "<IBB10fII", 130, 3 if n == 1 else 0, 10, 1, 0, 0, 0, 180, 0, 0, 0, 0, 1, 99, 56
+            )
+            self.data.extend(frame(0x43, n, header + nodes + sensor))
+            assert len(self.data) == 244
+        return len(packet)
+
+
+peer = ReceiptPeer()
+client = Link(peer)
+client.owner = 42
+client.origin_us = 0xFFFFFFF0
+client.command_seq = 0
+for i in (1, 2):
+    state = client.drive([s288_target(1, 10, 0, 0, 0)], imu=True, mount=(1, 0, 0, 0))
+    assert state["receipt_retried"] and state["queue_us"] == 16 and state["bus_us"] == 202
+    assert len(state["joints"]) == 15 and state["joints"][10]["rotor_raw"] == -50010
+    if i == 1:
+        assert state["imu"]["body"]["projected_gravity"] == [0, 0, -1]
+    else:
+        assert state["imu"] is None and state["imu_error"]
+assert peer.types == [0x42, 0x44, 0x42, 0x44] and client.receipt_reads == 2
+print("combined 15-motor + IMU ACK, uint32 clock wrap and read-only receipt retry passed")
+
+from bridge import stop_detail
+
+assert "bus 1 ID 10" in stop_detail(
+    5, [dict(bus=1, id=10, shell=50, winding=28, voltage=11.5, error=0, warning=0)]
+)
+assert "500 ms" in stop_detail(17, [])

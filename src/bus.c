@@ -1,4 +1,4 @@
-/* Explicit, timed S288 diagnostics. Never broadcast or command a position during discovery. */
+/* S288 half-duplex DMA. Discovery always uses zero torque. */
 #include "bridge.h"
 #include "query.h"
 #include "protocol.h"
@@ -33,6 +33,9 @@ volatile struct {
     uint32_t count, bus, id, round, status, rx_size, tx_left, prep_cycles, turnaround_cycles, duration_cycles,
         rx_finished, imu_samples;
 } last_loss;
+/* Only an explicitly requested stream can run beyond the timed diagnostic window.
+ * Without new groups even a streaming controller loses power after 500 ms. */
+enum { STREAM_SESSION = 255 };
 static volatile unsigned requested_seconds;
 volatile struct {
     uint32_t state, stop_reason, rounds, detected[3], baud_divisor[3], started_us, finished_us, late_rounds;
@@ -42,6 +45,93 @@ static volatile uint32_t until, alive, abort_now;
 volatile uint32_t bus_disabled;
 static uint8_t rxbuf[3][28];
 static volatile uint32_t start[3], sw[3], end[3], active[3];
+static volatile uint32_t owner_request, drive_owner, queued_seq;
+static uint32_t accepted_seq, first_tx, last_drive, expiry_count, bad_plans;
+static DrivePlan queued, live;
+static uint16_t fresh[3];
+static uint8_t tx_control[3][20];
+static bool responding;
+static unsigned rejection;
+
+unsigned motor_submit(const uint8_t *payload, unsigned len, uint32_t seq, uint32_t now, unsigned with_imu) {
+    if (!drive_owner || abort_now || run.state != 1)
+        return DRIVE_OWNER;
+    if (queued_seq)
+        return DRIVE_BUSY;
+    uint32_t owner = drive_owner;
+    unsigned status = drive_parse(&queued, payload, len, owner, seq, accepted_seq, now);
+    if (status)
+        return status;
+    if (owner != drive_owner || abort_now)
+        return DRIVE_ABORTED;
+    queued.with_imu = with_imu;
+    accepted_seq = seq;
+    __DMB();
+    queued_seq = seq;
+    xTaskNotifyGive(servo);
+    return DRIVE_OK;
+}
+
+/* Check every endpoint against the last completed round before any nonzero transmission. */
+static unsigned validate_plan(const DrivePlan *plan) {
+    if (us() - plan->accepted_us > MOTION_TTL_US)
+        return DRIVE_STALE;
+    for (unsigned i = 0; i < plan->count; i++) {
+        const uint8_t *v = plan->item[i];
+        unsigned j = (v[0] >> 4) - 1, id = v[0] & 15;
+        if (!(fresh[j] & (1u << id)) || (bus_disabled & (1u << j)))
+            return DRIVE_FEEDBACK;
+        const volatile Feedback *f = &motor[j][id];
+        if (f->fault || f->warn || (f->last[2] & 0xf0) != 0x10)
+            return DRIVE_FEEDBACK;
+        int32_t rotor;
+        int16_t speed;
+        memcpy(&rotor, (const void *)(f->last + 10), 4);
+        memcpy(&speed, (const void *)(f->last + 8), 2);
+        if (!drive_effort_ok(v, rotor, speed))
+            return DRIVE_RANGE;
+    }
+    return DRIVE_OK;
+}
+static void prepare_round(void) {
+    responding = queued_seq != 0;
+    first_tx = 0;
+    rejection = 0;
+    if (responding) {
+        __DMB();
+        live = queued;
+        queued_seq = 0;
+    }
+    if (live.count || responding) {
+        rejection = validate_plan(&live);
+        if (responding && !rejection)
+            last_drive = us();
+        if (rejection) {
+            if (rejection == DRIVE_STALE)
+                expiry_count++;
+            else
+                bad_plans++;
+            live.count = 0;
+        }
+    }
+}
+static const uint8_t *command_for(int bus, unsigned id) {
+    for (unsigned k = 0; k < live.count; k++) {
+        const uint8_t *item = live.item[k];
+        if (item[0] == ((bus + 1u) << 4 | id)) {
+            if (us() - live.accepted_us > MOTION_TTL_US) {
+                rejection = DRIVE_STALE;
+                live.count = 0;
+                expiry_count++;
+                return request[id];
+            }
+            drive_packet(tx_control[bus], item);
+            return tx_control[bus];
+        }
+    }
+    return request[id];
+}
+
 static uint32_t rd32(const uint8_t *p) {
     uint32_t w;
     memcpy(&w, p, 4);
@@ -105,8 +195,8 @@ void motor_quarantine(void) {
     run.state = 2;
 }
 unsigned motor_state(void) { return run.state == 1 || requested_seconds != 0; }
-unsigned motor_request(unsigned seconds) {
-    if (seconds > 180 || (st.fault & STUCK_MOTOR))
+unsigned motor_request(unsigned seconds, uint32_t owner) {
+    if ((seconds > 180 && (seconds != STREAM_SESSION || !owner)) || (st.fault & STUCK_MOTOR))
         return 1;
     taskENTER_CRITICAL();
     unsigned result = 0;
@@ -115,8 +205,10 @@ unsigned motor_request(unsigned seconds) {
         stop(2);
     } else if (motor_state())
         result = 2;
-    else
+    else {
+        owner_request = owner;
         requested_seconds = seconds;
+    }
     taskEXIT_CRITICAL();
     return result;
 }
@@ -215,9 +307,9 @@ static int launch(int j, unsigned id) {
     if (id >= 15 || abort_now || run.state != 1)
         return 0;
     volatile Feedback *f = &motor[j][id];
-    const uint8_t *cmd = request[id];
-    if (rd32(cmd + 16) != s_crc(cmd, 16) || cmd[2] != (0x90 | id) || rd32(cmd + 4) || rd32(cmd + 8) ||
-        rd32(cmd + 12)) {
+    const uint8_t *cmd = command_for(j, id);
+    if (rd32(cmd + 16) != s_crc(cmd, 16) || cmd[2] != (0x90 | id) || cmd[0] != 0xfe || cmd[1] != 0xee ||
+        cmd[3] != 0) {
         stop(2);
         return 0;
     }
@@ -251,6 +343,8 @@ static int launch(int j, unsigned id) {
     taskENTER_CRITICAL();
     (void)p->u->sts;
     p->u->sts = ~USART_TDC_FLAG;
+    if (!first_tx && (cmd != request[id] || !live.count))
+        first_tx = us();
     armed[j] = cyc();
     p->tx->ctrl_bit.chen = 1;
     p->u->ctrl1_bit.tdcien = 1;
@@ -363,6 +457,11 @@ volatile struct {
 static volatile unsigned timer_armed;
 
 void TMR2_GLOBAL_IRQHandler(void) {
+    unsigned pending = TMR2->ists & TMR2->iden;
+    if (pending & TMR_C2_FLAG)
+        host_tx_timer();
+    if (!(pending & TMR_C1_FLAG))
+        return;
     TMR2->iden &= ~TMR_C1_INT;
     TMR2->ists = ~TMR_C1_FLAG;
     if (timer_armed) {
@@ -372,17 +471,21 @@ void TMR2_GLOBAL_IRQHandler(void) {
     }
 }
 static void sleep_to(uint32_t time) {
+    taskENTER_CRITICAL();
     TMR2->c1dt = time;
     TMR2->ists = ~TMR_C1_FLAG;
     timer_armed = 1;
     TMR2->iden |= TMR_C1_INT;
+    taskEXIT_CRITICAL();
     if ((int32_t)(time - us()) > 0)
         ulTaskNotifyTake(pdTRUE, 1);
+    taskENTER_CRITICAL();
     timer_armed = 0;
     TMR2->iden &= ~TMR_C1_INT;
+    taskEXIT_CRITICAL();
 }
-static uint16_t fresh[3];
-static void publish_round(uint8_t found[3][15], const uint8_t n[3]) {
+
+static void publish_round(uint8_t found[3][15], const uint8_t n[3], bool periodic) {
     /* One coherent 100 Hz frame. No stale angle is marked fresh. */
     uint8_t body[6 + 15 * 11] = {0};
     uint32_t now = us();
@@ -403,7 +506,22 @@ static void publish_round(uint8_t found[3][15], const uint8_t n[3]) {
                     p[5 + i] = f->last[8 + i];
             }
         }
-    host_joints(body, 6 + body[5] * 11);
+    unsigned size = 6 + body[5] * 11;
+    if (responding) {
+        for (unsigned i = 0; i < live.count; i++) {
+            unsigned address = live.item[i][0];
+            if (!(fresh[(address >> 4) - 1] & (1u << (address & 15)))) {
+                rejection = DRIVE_MISSING;
+                live.count = 0;
+                break;
+            }
+        }
+        host_drive_reply(live.seq, abort_now ? DRIVE_ABORTED : rejection, live.accepted_us, first_tx, body,
+                         size, live.with_imu);
+        responding = false;
+    }
+    if (periodic && !abort_now)
+        host_joints(body, size);
 }
 static void sweep(uint8_t found[3][15], const uint8_t n[3], unsigned spacing) {
     uint32_t begin = us();
@@ -521,7 +639,9 @@ static int idle_mark(int j) {
     run.released_high[j] = !!(p->g->idt & mask);
     return high;
 }
-static void session(unsigned cycles, unsigned spacing) {
+static void session(unsigned seconds) {
+    bool streaming = seconds == STREAM_SESSION;
+    const unsigned duration = streaming ? 0u : seconds * 1000000u;
     if (st.fault & STUCK_MOTOR)
         return;
     uint8_t found[3][15], n[3] = {0};
@@ -540,13 +660,13 @@ static void session(unsigned cycles, unsigned spacing) {
     memset((void *)rtt, 0, sizeof(rtt));
     memset((void *)turn, 0, sizeof(turn));
 
-    if (!cycles || spacing != 10 || cycles > 18000) {
-        run.state = 9;
-        return;
-    }
+    drive_owner = queued_seq = accepted_seq = last_drive = expiry_count = bad_plans = 0;
+    live.count = 0;
+    responding = false;
+    memset(fresh, 0, sizeof(fresh));
     abort_now = 0;
     alive = us();
-    until = alive + 8000000 + cycles * spacing * 1000;
+    until = alive + 8000000 + duration;
     run.state = 1;
     __DMB();
     GPIOB->scr = GPIO_PINS_12;
@@ -581,23 +701,50 @@ static void session(unsigned cycles, unsigned spacing) {
     unsigned detected = n[0] + n[1] + n[2];
     if (!detected || detected > 15)
         stop(8);
-    TickType_t next = xTaskGetTickCount();
     run.started_us = us();
-    for (unsigned i = 0; i < cycles && !abort_now; i++) {
-        motor_beat++;
-        alive = us();
-        uint32_t round_start = cyc();
-        sweep(found, n, spacing);
-        if (spacing == 10 && !abort_now)
-            publish_round(found, n);
-        record(&round_cost, cyc() - round_start);
-        run.rounds++;
-        if (!xTaskDelayUntil(&next, spacing)) {
-            run.late_rounds++;
-            next = xTaskGetTickCount();
-            vTaskDelay(1);
+    uint32_t finish = run.started_us + duration;
+    if (streaming)
+        last_drive = run.started_us;
+    uint32_t next = run.started_us;
+    /* Poll at 100 Hz. A newly queued group can wake this task between ticks.
+       Keep the telemetry schedule independent of Linux timing. */
+    while (!abort_now && (streaming || (int32_t)(us() - finish) < 0)) {
+        uint32_t now = us();
+        if (!queued_seq && (int32_t)(now - next) < 0) {
+            sleep_to(next);
+            continue;
         }
+        if ((streaming || last_drive) && now - last_drive > 500000u) {
+            stop(17);
+            break;
+        }
+        motor_beat++;
+        alive = now;
+        if (streaming)
+            until = now + 600000u;
+        uint32_t round_start = cyc();
+        prepare_round();
+        sweep(found, n, 10);
+        run.rounds++;
+        if (!abort_now && !drive_owner)
+            drive_owner = owner_request;
+        bool periodic = (int32_t)(us() - next) >= 0;
+        if (periodic) {
+            next += 10000u;
+            if ((int32_t)(us() - next) >= 0) {
+                run.late_rounds++;
+                next = us() + 10000u;
+            }
+        }
+        if (periodic || responding)
+            publish_round(found, n, periodic);
+        record(&round_cost, cyc() - round_start);
     }
+    drive_owner = 0;
+    if (queued_seq)
+        host_drive_reply(queued_seq, DRIVE_ABORTED, queued.accepted_us, 0, NULL, 0, queued.with_imu);
+    queued_seq = 0;
+    live.count = 0;
     run.finished_us = us();
     for (int j = 0; j < 3; j++)
         setup(j, 0);
@@ -624,8 +771,40 @@ void motor_task(void *p) {
         unsigned seconds = requested_seconds;
         if (seconds) {
             requested_seconds = 0;
-            session(seconds * 100, 10);
+            session(seconds);
         }
         vTaskDelay(5);
     }
+}
+
+unsigned motor_diagnostics(uint8_t *out) {
+    uint32_t w[12 + 3 * 10] = {1,
+                               run.state,
+                               abort_now,
+                               run.rounds,
+                               run.late_rounds,
+                               !!drive_owner,
+                               live.count,
+                               expiry_count,
+                               bad_plans,
+                               round_cost.peak / MHZ,
+                               bus_disabled,
+                               !!(GPIOB->odt & GPIO_PINS_12)};
+    for (int j = 0; j < 3; j++) {
+        uint32_t *q = w + 12 + 10 * j;
+        q[0] = run.detected[j];
+        q[1] = bus_diag[j].submitted;
+        q[2] = bus_diag[j].valid;
+        q[3] = bus_diag[j].invalid;
+        q[4] = bus_diag[j].skipped;
+        q[5] = bus_diag[j].peak_us;
+        q[6] = run.idle_high[j];
+        q[7] = run.low_at_tx[j];
+        for (int id = 0; id < 15; id++) {
+            q[8] += motor[j][id].timeout;
+            q[9] += motor[j][id].crc_error;
+        }
+    }
+    memcpy(out, w, sizeof(w));
+    return sizeof(w);
 }

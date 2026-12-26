@@ -63,7 +63,12 @@ def groups(slot):
             Path("src") / x
             for x in ["imu.c", "tilt.c", "tilt.h", "calibration.c", "calibration.h", "parameters.c"]
         ]
-        group["Motor"] = [Path("src/bus.c"), Path("src/query.h")]
+        group["Motor"] = [
+            Path("src/bus.c"),
+            Path("src/query.h"),
+            Path("src/drive.c"),
+            Path("src/drive.h"),
+        ]
         group["Serial"] = [
             Path("src") / x for x in ["host.c", "link.c", "protocol.c", "link.h", "protocol.h"]
         ]

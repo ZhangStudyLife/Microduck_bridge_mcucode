@@ -15,7 +15,7 @@ static uint32_t u32(const void *p) {
     return x;
 }
 unsigned pack(uint8_t *out, uint8_t type, uint32_t seq, const void *payload, unsigned length) {
-    if (length > LIMIT)
+    if (length > (type == 0x43 ? REPLY_LIMIT : LIMIT))
         return 0;
     out[0] = 0xa5;
     out[1] = 0x5a;
@@ -56,7 +56,7 @@ int parse(Parser *p, uint8_t c, uint32_t now) {
     if (p->used < 4)
         return 0;
     unsigned n = p->buf[3];
-    if (n > LIMIT) {
+    if (n > ((p->buf[2] == 0x40 || p->buf[2] == 0x42) ? MAX_DRIVE_BYTES : LIMIT)) {
         p->len++;
         p->used = 0;
         return 0;
@@ -75,6 +75,12 @@ int parse(Parser *p, uint8_t c, uint32_t now) {
     if (n == 12 && p->buf[2] == 0x38 && u32(p->buf + 8) == BRIDGE_MODEL)
         return LINK_CONTROL;
     if (n >= 4 && u32(p->buf + 8) == BRIDGE_MODEL) {
+        if ((p->buf[2] == 0x40 || p->buf[2] == 0x42) && n >= DRIVE_HEADER)
+            return LINK_DRIVE;
+        if (p->buf[2] == 0x3c && n == 4)
+            return LINK_BUS_INFO;
+        if (p->buf[2] == 0x44 && n == 8)
+            return LINK_DRIVE;
         if (p->buf[2] == 0x3a && n == 4)
             return LINK_SAMPLE;
         if (p->buf[2] == 0x02 && n == 4)

@@ -1,12 +1,21 @@
 #pragma once
 #include "protocol.h"
 #define BRIDGE_MODEL 0x3142444du /* MDB1 */
-#define WIRE_VERSION 0x00010002u
-#define FIRMWARE_VERSION 0x00000300u
+#define WIRE_VERSION 0x00010003u
+#define FIRMWARE_VERSION 0x00000404u
 #define DEFAULT_BAUD 3000000u
 #define BAUD_COUNT 8u
 /* HELLO is independent of clock sync, streaming and IMU health. */
-enum { LINK_HELLO = 4, LINK_PREPARE, LINK_COMMIT, LINK_CONTROL, LINK_LEGACY, LINK_SAMPLE };
+enum {
+    LINK_HELLO = 4,
+    LINK_PREPARE,
+    LINK_COMMIT,
+    LINK_CONTROL,
+    LINK_LEGACY,
+    LINK_SAMPLE,
+    LINK_DRIVE,
+    LINK_BUS_INFO
+};
 enum { LINK_STABLE, LINK_DRAIN, LINK_GUARD, LINK_TRIAL };
 typedef struct {
     uint32_t current, old, next, token, deadline, hello_seq, hello_time, committed;

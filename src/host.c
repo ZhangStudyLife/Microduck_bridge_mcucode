@@ -4,7 +4,7 @@
 #include "calibration.h"
 #include "tilt.h"
 static uint32_t reset_reason, reset_at;
-static uint8_t rbuf[2048], tx[192], reply_buf[192];
+static uint8_t rbuf[2048], tx[REPLY_LIMIT + 10], reply_buf[LIMIT + 10];
 static Link link = {.current = DEFAULT_BAUD};
 volatile struct {
     uint32_t baud_divisor, scheduled, completed, dropped, rx_errors, accepted, crc_errors, out_of_order,
@@ -16,7 +16,33 @@ static uint32_t sample_query;
 static uint8_t latest_joints[180];
 static volatile unsigned joints_len;
 static volatile uint32_t joints_seq;
-static uint32_t joints_sent, imu_pending;
+static uint32_t joints_sent;
+static volatile unsigned imu_pending, drive_reply_len;
+static uint8_t drive_reply[REPLY_LIMIT + 10];
+static volatile unsigned cached_size;
+static uint32_t cached_owner;
+static unsigned fill_sample(uint8_t data[54]);
+/* The motor task writes one receipt after the actual half-duplex exchanges. */
+void host_drive_reply(uint32_t seq, unsigned result, uint32_t accepted_us, uint32_t sent_us,
+                      const uint8_t *group, unsigned size, unsigned with_imu) {
+    uint8_t data[REPLY_LIMIT] = {0};
+    if (drive_reply_len || size > LIMIT - 9)
+        return;
+    data[0] = result;
+    memcpy(data + 1, &accepted_us, 4);
+    memcpy(data + 5, &sent_us, 4);
+    if (size)
+        memcpy(data + 9, group, size);
+    if (with_imu && !result) {
+        fill_sample(data + 9 + size);
+        size += 54;
+    }
+    unsigned n = pack(drive_reply, with_imu ? 0x43 : 0x41, seq, data, 9 + size);
+    __DMB();
+    cached_size = n;
+    drive_reply_len = n;
+    xTaskNotifyGive(host);
+}
 /* One writer (motor), one lower-priority reader (host). Never wait for serial. */
 void host_joints(const uint8_t *data, unsigned length) {
     if (length > sizeof(latest_joints) || uart.baud < 1000000)
@@ -25,9 +51,46 @@ void host_joints(const uint8_t *data, unsigned length) {
     joints_len = length;
     __DMB();
     joints_seq++;
+    xTaskNotifyGive(host);
 }
 static uint32_t tx_time;
-static int transmitting(void) { return DMA2_CHANNEL3->dtcnt || USART4->ctrl1_bit.tdcien; }
+/* Space bursts for hosts with a 64-byte PIO FIFO. No delay loops in tasks or ISRs.
+   TMR2 CH1 is the motor timer; CH2 paces UART4 exclusively. */
+static volatile uint32_t tx_end_us;
+static volatile unsigned tx_len, tx_offset;
+static volatile unsigned gap_us = 140;
+static void send_part(void) {
+    unsigned count = tx_len - tx_offset;
+    if (gap_us && uart.baud >= 1000000 && count > 52)
+        count = 52;
+    DMA2_CHANNEL3->ctrl_bit.chen = 0;
+    DMA2->clr = 0xf00;
+    DMA2_CHANNEL3->maddr = (uint32_t)(tx + tx_offset);
+    DMA2_CHANNEL3->dtcnt = count;
+    tx_offset += count;
+    USART4->sts = ~USART_TDC_FLAG;
+    __DMB();
+    DMA2_CHANNEL3->ctrl_bit.chen = 1;
+    USART4->ctrl1_bit.tdcien = 1;
+}
+void host_tx_timer(void) {
+    TMR2->iden &= ~TMR_C2_INT;
+    TMR2->ists = ~TMR_C2_FLAG;
+    if (tx_len && tx_offset < tx_len)
+        send_part();
+}
+static void next_part(void) {
+    uint32_t due = tx_end_us + gap_us;
+    if (uart.baud >= 1000000 && gap_us && (int32_t)(due - us()) > 8) {
+        TMR2->c2dt = due;
+        TMR2->ists = ~TMR_C2_FLAG;
+        TMR2->iden |= TMR_C2_INT;
+        if ((int32_t)(due - us()) <= 0)
+            host_tx_timer();
+    } else
+        send_part();
+}
+static int transmitting(void) { return tx_len != 0; }
 static unsigned consumer;
 static Parser parser;
 
@@ -35,6 +98,10 @@ volatile Stat cost_tx, cost_rx, wire_time;
 static volatile uint32_t tx_start;
 static void configure_baud(uint32_t rate) {
     NVIC_DisableIRQ(USART4_IRQn);
+    taskENTER_CRITICAL();
+    TMR2->iden &= ~TMR_C2_INT;
+    tx_len = tx_offset = 0;
+    taskEXIT_CRITICAL();
     crm_periph_clock_enable(CRM_USART4_PERIPH_CLOCK, TRUE);
     crm_periph_clock_enable(CRM_DMA2_PERIPH_CLOCK, TRUE);
     dmamux_enable(DMA2, TRUE);
@@ -70,7 +137,8 @@ static void configure_baud(uint32_t rate) {
     usart_receiver_enable(USART4, TRUE);
     usart_transmitter_enable(USART4, TRUE);
     usart_enable(USART4, TRUE);
-    NVIC_SetPriority(USART4_IRQn, 7);
+    USART4->ctrl1_bit.idleien = 1;
+    NVIC_SetPriority(USART4_IRQn, 6);
     NVIC_ClearPendingIRQ(USART4_IRQn);
     NVIC_EnableIRQ(USART4_IRQn);
     /* J1 RX=PA1, TX=PA0. */
@@ -84,9 +152,28 @@ static void configure_baud(uint32_t rate) {
     gpio_init(GPIOA, &pins);
 }
 void USART4_IRQHandler(void) {
-    USART4->ctrl1_bit.tdcien = 0;
-    record(&wire_time, cyc() - tx_start);
-    uart.completed++;
+    BaseType_t wake_host = pdFALSE;
+    uint32_t flags = USART4->sts;
+    if (flags & USART_IDLEF_FLAG) {
+        (void)USART4->dt;
+        if (flags & 15)
+            uart.rx_errors++;
+    }
+    if ((flags & USART_TDC_FLAG) && USART4->ctrl1_bit.tdcien) {
+        USART4->ctrl1_bit.tdcien = 0;
+        tx_end_us = us();
+        if (tx_offset < tx_len) {
+            next_part();
+            if (!(flags & USART_IDLEF_FLAG))
+                return;
+        } else {
+            tx_len = 0;
+            record(&wire_time, cyc() - tx_start);
+            uart.completed++;
+        }
+    }
+    vTaskNotifyGiveFromISR(host, &wake_host);
+    portYIELD_FROM_ISR(wake_host);
 }
 static int uart_failed(void) {
     /* Cable silence is normal. A disabled RX channel is not: without this check
@@ -96,31 +183,28 @@ static int uart_failed(void) {
            !USART4->ctrl3_bit.dmaten || (transmitting() && us() - tx_time > 30000u);
 }
 static void schedule(const uint8_t *p, unsigned n) {
-    if (DMA2_CHANNEL3->dtcnt || USART4->ctrl1_bit.tdcien) {
+    if (transmitting() || !n || n > sizeof(tx)) {
         uart.dropped++;
         return;
     }
-    DMA2_CHANNEL3->ctrl_bit.chen = 0;
     if (p != tx)
         memcpy(tx, p, n);
-    DMA2->clr = 0xf00;
-    DMA2_CHANNEL3->dtcnt = n;
-    USART4->sts = ~USART_TDC_FLAG;
-    __DMB();
     tx_time = us();
     tx_start = cyc();
     taskENTER_CRITICAL();
-    DMA2_CHANNEL3->ctrl_bit.chen = 1;
-    USART4->ctrl1_bit.tdcien = 1;
+    tx_len = n;
+    tx_offset = 0;
+    next_part();
     taskEXIT_CRITICAL();
     uart.scheduled++;
 }
 void host_send(void) {
+    imu_pending = 1;
     if (host)
         xTaskNotifyGive(host);
 }
 static void request_reset(uint32_t reason) {
-    motor_request(0);
+    motor_request(0, 0);
     reset_at = us() + 30000;
     reset_reason = reason;
 }
@@ -162,7 +246,7 @@ static void control_request(void) {
             result = imu_request(arg);
             break;
         case 6:
-            result = trial && arg ? 2 : motor_request(arg);
+            result = trial && arg ? 2 : motor_request(arg, 0);
             break;
         /* A status read or unrelated heartbeat cannot confirm a trial. */
         case 7:
@@ -179,6 +263,15 @@ static void control_request(void) {
                 result = 2;
             else if (!Cal_Save())
                 result = 4;
+            break;
+        case 11:
+            if (arg > 50 || motor_state())
+                result = 2;
+            else
+                gap_us = arg * 10u;
+            break;
+        case 10:
+            result = (trial || link.current < 1000000 || !arg) ? 2 : motor_request(arg, seq);
             break;
         case 9:
             if (arg > 1)
@@ -310,6 +403,40 @@ static void ingest(uint8_t c) {
     }
     if (reset_reason)
         return;
+    if (op == LINK_DRIVE || op == LINK_BUS_INFO) {
+        if (link.phase != LINK_STABLE)
+            return;
+        uint32_t seq;
+        memcpy(&seq, parser.buf + 4, 4);
+        if (op == LINK_BUS_INFO) {
+            uint8_t data[LIMIT];
+            unsigned n = motor_diagnostics(data);
+            waiting = pack(reply_buf, 0x3d, seq, data, n);
+        } else if (parser.buf[2] == 0x44) {
+            /* Read-only replay. Never requeue or extend the life of a motor command. */
+            uint32_t owner;
+            memcpy(&owner, parser.buf + 12, 4);
+            taskENTER_CRITICAL();
+            uint32_t saved = 0, stamp = 0;
+            memcpy(&saved, drive_reply + 4, 4);
+            memcpy(&stamp, drive_reply + 9, 4);
+            if (!drive_reply_len && owner && owner == cached_owner && saved == seq && cached_size &&
+                us() - stamp < MOTION_TTL_US && motor_state())
+                drive_reply_len = cached_size;
+            taskEXIT_CRITICAL();
+        } else if (!drive_reply_len) {
+            uint32_t received = us();
+            unsigned rc = motor_submit(parser.buf + 8, parser.buf[3], seq, received, parser.buf[2] == 0x42);
+            if (!rc)
+                memcpy(&cached_owner, parser.buf + 12, 4);
+            if (rc) {
+                uint8_t data[9] = {rc};
+                memcpy(data + 1, &received, 4);
+                waiting = pack(reply_buf, parser.buf[2] + 1, seq, data, sizeof(data));
+            }
+        }
+        return;
+    }
     if (op == LINK_LEGACY) {
         if (link.phase == LINK_STABLE)
             legacy_info();
@@ -359,7 +486,7 @@ static void ingest(uint8_t c) {
 }
 /* A higher-priority sensor task publishes the counter last. Build the response
  * only when TX is idle so a previous frame never ages a snapshot in the queue. */
-static unsigned sample_packet(uint8_t *out, uint32_t query) {
+static unsigned fill_sample(uint8_t data[54]) {
     uint32_t seq, stamp;
     float q[4], g[3], a[3];
     uint8_t valid;
@@ -377,14 +504,17 @@ static unsigned sample_packet(uint8_t *out, uint32_t query) {
     uint32_t age = us() - stamp;
     if (age > 2500)
         valid &= ~1u;
-    uint8_t data[54];
     encode_imu(data, stamp, valid, q, g, a);
-    if (query) {
-        memcpy(data + 46, &seq, 4);
-        memcpy(data + 50, &age, 4);
+    memcpy(data + 46, &seq, 4);
+    memcpy(data + 50, &age, 4);
+    return valid & 1u;
+}
+static unsigned sample_packet(uint8_t *out, uint32_t query) {
+    uint8_t data[54];
+    unsigned valid = fill_sample(data);
+    if (query)
         return pack(out, 0x3b, query, data, sizeof(data));
-    }
-    if (!(valid & 1u))
+    if (!valid)
         return 0;
     return pack(out, 1, ++uart.imu_frames, data, 46);
 }
@@ -395,7 +525,7 @@ void host_task(void *p) {
     configure_baud(link.current);
 
     for (;;) {
-        uint32_t num = ulTaskNotifyTake(pdTRUE, 1);
+        ulTaskNotifyTake(pdTRUE, 1);
         uint32_t began = cyc();
         host_beat++;
         if (reset_reason && ((!waiting && !transmitting()) || (int32_t)(us() - reset_at) >= 0))
@@ -428,10 +558,15 @@ void host_task(void *p) {
         uart.denied = parser.denied;
         uart.parser_resync = parser.resync;
         uart.rate_hz = publish_hz;
-        if (num && link.phase == LINK_STABLE)
-            imu_pending = 1;
+
         if (transmitting())
             continue;
+        if (drive_reply_len) {
+            __DMB();
+            schedule(drive_reply, drive_reply_len);
+            drive_reply_len = 0;
+            continue;
+        }
         if (waiting) {
             schedule(reply_buf, waiting);
             waiting = 0;

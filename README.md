@@ -1,11 +1,25 @@
 # Microduck_bridge_mcucode
 
-MicroDuck Bridge V1 的固件。主控为 AT32F402CBU7，外晶振 24 MHz，系统时钟 216 MHz。FreeRTOS 使用静态任务和 Cortex-M4F 硬件浮点。LSM6DSV16X 由数据就绪中断触发 SPI1 DMA，约 1 kHz 更新姿态。Linux 经 J1 获取 IMU、三路 S288 诊断、版本和升级服务。
+MicroDuck Bridge V1 的固件。主控为 AT32F402CBU7，外晶振 24 MHz，系统时钟 216 MHz。FreeRTOS 使用静态任务和 Cortex-M4F 硬件浮点。LSM6DSV16X 由数据就绪中断触发 SPI1 DMA，约 1 kHz 更新姿态。Linux 经 J1 获取 IMU、三路 S288 控制与诊断、版本和升级服务。
 
-上电保持 PB12 低。普通查询、姿态读取和升级不会打开舵机电源。当前只提供显式限时的零力矩探测与反馈，**未开放位置、速度或力矩目标下发**。不要将诊断轮询当成行走控制器。
+上电保持 PB12 低。普通查询、姿态读取和升级不会打开舵机电源。显式启动驱动会话后先探测各 ID、读取位置，再允许下发位置、目标速度、前馈力矩和增益。可在同一回执中取得所有关节状态及最新 IMU。控制程序由瑞莎主动运行，上电不会自动执行轨迹。
 
-- [Linux 串口、标定与 OTA](docs/串口协议.md)
+- [Linux 串口、舵机、标定与 OTA](docs/串口协议.md)
 - [足式机器人观测与实测](docs/姿态与验证.md)
+- [瑞莎双舵机实测、延迟定义和复测](docs/瑞莎联调.md)
+
+## 瑞莎 Zero 3W
+
+实测为 UART5 M1。可使用 `/dev/ttyS5`，或在使用 radxa 账号且确定接线相符时安装 `tools/99-microduck-bridge.rules`。规则只匹配 fe690000.serial 的 ttyS5，保留 dialout 组并允许 radxa 用户直接打开。不会启动服务。
+
+```bash
+sudo apt-get install python3-serial
+sudo install -m 0644 tools/99-microduck-bridge.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules
+sudo udevadm trigger --action=change --settle /sys/class/tty/ttyS5
+python3 tools/bridge.py --port /dev/microduck-bridge version
+python3 tools/bridge.py --port /dev/microduck-bridge sample
+```
 
 ## 从干净检出构建
 
@@ -49,7 +63,7 @@ Keil 产物位于 `dist/keil`，GNU 产物位于 `dist/gcc`。两套构建检查
 | `factory.hex` | DAP 首装或维修。覆盖 Boot、两槽及元数据，确认 A 并清空备用槽。使用按扇区擦除以保留末尾标定页。 |
 | `MicroDuck-vX.Y.Z-编译器.ota.zip` | 已有对应 Boot 的设备。原样交给 `bridge.py upgrade`，客户端选择非活动槽。不会覆盖 Boot。 |
 | `manifest.json`、`SHA256SUMS`、`NOTICE.txt` | 版本、工具链、编译时提交、地址、大小、哈希与依赖说明。 |
-| `bridge.py`、`串口协议.md` | 在 Linux 运行的工具和串口定义。 |
+| `bridge.py`、`bench_s288.py`、`串口协议.md` | 在 Linux 运行的工具和串口定义。 |
 
 [GitHub Actions](.github/workflows/bridge.yml) 应部署在固件仓库。PR、推送 main、手动触发与 v 标签会编译和测试。普通构建留存 14 天的 Actions 产物。只有与 `src/link.h` 固件版本相符的 v 标签推送才会创建 Release 草稿。它不会发布到设备。下载 Actions 的外层压缩包后取出里面的 `.ota.zip` 即可。通过 Release 单独下载的 `.ota.zip` 无需解压。
 

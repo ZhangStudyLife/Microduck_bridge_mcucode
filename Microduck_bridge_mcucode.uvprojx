@@ -444,6 +444,16 @@
               <FileType>5</FileType>
               <FilePath>src\query.h</FilePath>
             </File>
+            <File>
+              <FileName>drive.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>src\drive.c</FilePath>
+            </File>
+            <File>
+              <FileName>drive.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>src\drive.h</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>
@@ -1123,6 +1133,16 @@
               <FileName>query.h</FileName>
               <FileType>5</FileType>
               <FilePath>src\query.h</FilePath>
+            </File>
+            <File>
+              <FileName>drive.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>src\drive.c</FilePath>
+            </File>
+            <File>
+              <FileName>drive.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>src\drive.h</FilePath>
             </File>
           </Files>
         </Group>
@@ -1851,6 +1871,16 @@
               <FileName>query.h</FileName>
               <FileType>5</FileType>
               <FilePath>src\query.h</FilePath>
+            </File>
+            <File>
+              <FileName>drive.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>src\drive.c</FilePath>
+            </File>
+            <File>
+              <FileName>drive.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>src\drive.h</FilePath>
             </File>
           </Files>
         </Group>

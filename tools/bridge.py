@@ -124,6 +124,71 @@ def mounting_rotation(level, nose_up):
     return [v / (2 * math.sqrt(outer[index][index])) for v in outer[index]]
 
 
+RATIO = 70070.0 / 243.0
+COUNTS_PER_RAD = RATIO * 32768 / math.tau
+SPEED_PER_RAD_S = RATIO * 2.56 / math.tau
+KP_SCALE = 1280000 / (RATIO**2)
+KD_SCALE = 100 * KP_SCALE
+DRIVE_ERRORS = {
+    1: "wire format",
+    2: "no active drive session",
+    3: "stale feedback or sequence",
+    4: "invalid previous feedback",
+    5: "PD demand above limit",
+    6: "previous command pending",
+    7: "session stopped",
+    8: "missing motor response",
+}
+
+
+def stop_detail(code, motors):
+    """Explain the MCU cutoff using the cached fault frame, even with power now off."""
+    reason = {
+        0: "none",
+        1: "timeout or stalled motor task",
+        2: "stop request",
+        5: "motor limit, warning or error",
+        8: "no supported topology",
+        15: "unexpected motor mode or timeout",
+        16: "motor task quarantined",
+        17: "no fresh drive command for 500 ms",
+    }.get(code, "unknown stop")
+    limits = []
+    if code == 5:
+        for j in motors:
+            prefix = f"bus {j['bus']} ID {j['id']}"
+            if j["shell"] >= 50:
+                limits.append(f"{prefix}: shell {j['shell']} C >= 50 C")
+            if j["winding"] >= 55:
+                limits.append(f"{prefix}: winding {j['winding']} C >= 55 C")
+            if not 9 <= j["voltage"] <= 13:
+                limits.append(f"{prefix}: voltage {j['voltage']} V outside 9..13 V")
+            if j["error"] or j["warning"]:
+                limits.append(f"{prefix}: error {j['error']}, warning {j['warning']}")
+    return ", ".join(limits) if limits else reason
+
+
+def target(bus, motor_id, position_rad, kp, kd, *, velocity_rad_s=0.0, torque_nm=0.0):
+    """One S288 command in output-equivalent SI units. Position uses the multi-turn rotor."""
+    if bus not in (1, 2, 3) or motor_id not in range(15):
+        raise ValueError("invalid bus or ID")
+    if not all(map(math.isfinite, (position_rad, kp, kd, velocity_rad_s, torque_nm))) or min(kp, kd) < 0:
+        raise ValueError("invalid S288 values")
+    values = (
+        round(torque_nm * 256000 / RATIO),
+        round(velocity_rad_s * SPEED_PER_RAD_S),
+        round(position_rad * COUNTS_PER_RAD),
+        round(kp * KP_SCALE),
+        round(kd * KD_SCALE),
+    )
+    if (kp and not values[3]) or (kd and not values[4]):
+        raise ValueError("gain rounds to zero")
+    try:
+        return struct.pack("<Bhhihh", bus * 16 + motor_id, *values)
+    except struct.error as exc:
+        raise ValueError("S288 wire range exceeded") from exc
+
+
 def frame(kind, seq, payload):
     v = struct.pack("<BBI", kind, len(payload), seq & 0xFFFFFFFF) + payload
     return b"\xa5\x5a" + v + struct.pack("<H", binascii.crc_hqx(v, 65535))
@@ -135,12 +200,18 @@ class Link:
         self.buf = bytearray()
         self.seq = 0
         self.bad = 0
+        self.imu_count = 0
+        self.imu_gaps = 0
+        self.imu_seq = None
+        self.last_imu = None
+        self.owner = 0
+        self.receipt_reads = 0
         self.synced = False
 
     def read(self, limit):
         while time.monotonic() < limit:
             while len(self.buf) >= 4:
-                if self.buf[:2] != b"\xa5\x5a" or self.buf[3] > 180:
+                if self.buf[:2] != b"\xa5\x5a" or self.buf[3] > (234 if self.buf[2] == 0x43 else 180):
                     del self.buf[0]
                     continue
                 n = self.buf[3] + 10
@@ -152,7 +223,17 @@ class Link:
                     del self.buf[0]
                     continue
                 del self.buf[:n]
-                return v[2], int.from_bytes(v[4:8], "little"), v[8:-2]
+                seq = int.from_bytes(v[4:8], "little")
+                payload = v[8:-2]
+                if v[2] == 1 and len(payload) == 46 and payload[5] == 10:
+                    if self.imu_seq is not None:
+                        gap = (seq - self.imu_seq - 1) & 0xFFFFFFFF
+                        if gap < 0x80000000:
+                            self.imu_gaps += gap
+                    self.imu_seq = seq
+                    self.imu_count += 1
+                    self.last_imu = bytes(payload)
+                return v[2], seq, payload
             self.buf += self.port.read(max(1, min(4096, self.port.in_waiting)))
         raise TimeoutError("no response")
 
@@ -163,6 +244,11 @@ class Link:
             raise IOError("short write")
 
     def switch(self, rate):
+        # On the Zero 3W, going directly from 3 Mbaud to 4 Mbaud can pick
+        # 62.526 MHz. Preselect the fractional clock without transmitting.
+        if sys.platform.startswith("linux") and rate == 4000000:
+            self.port.baudrate = 921600
+        self.imu_seq = self.last_imu = None
         self.port.baudrate = rate
         self.synced = False
         self.buf.clear()
@@ -301,6 +387,10 @@ class Link:
         start = time.perf_counter_ns()
         raw = self.exchange(0x3A, nonce, struct.pack("<I", BOARD), timeout)
         elapsed = (time.perf_counter_ns() - start) // 1000
+        return self.decode_sample(raw, elapsed, timeout, mount)
+
+    @staticmethod
+    def decode_sample(raw, elapsed, timeout, mount=None):
         if len(raw) != 54:
             raise ValueError("bad observation packet")
         seq, age = struct.unpack_from("<II", raw, 46)
@@ -322,7 +412,146 @@ class Link:
         info = dict(zip(names, struct.unpack("<%dI" % len(names), raw)))
         if info["board"] != BOARD or info["op"] != op or info["result"]:
             raise ValueError(str(info))
+        if op == 10:
+            self.owner = seq
+        elif op in (2, 3, 6):
+            self.owner = 0
         return info
+
+    def buses(self):
+        p = self.exchange(0x3C, secrets.randbits(32) or 1, struct.pack("<I", BOARD))
+        if len(p) != 168:
+            raise ValueError("bad bus diagnostic size")
+        v = struct.unpack("<42I", p)
+        info = dict(
+            zip(
+                "format state stop rounds late_rounds drive_session active_targets expired rejected peak_us isolated power".split(),
+                v,
+            )
+        )
+        info["buses"] = [
+            dict(
+                zip(
+                    "detected queried good bad skipped peak_us idle_high tx_low timeouts_incl_scan crc".split(),
+                    v[i : i + 10],
+                )
+            )
+            for i in range(12, 42, 10)
+        ]
+        info["stop_reason"] = (
+            self.motors()["stop_reason"] if info["stop"] == 5 else stop_detail(info["stop"], [])
+        )
+        return info
+
+    def start_drive(self, seconds=20):
+        """Power on at zero torque. seconds=None explicitly requests heartbeat-limited streaming."""
+        if seconds is not None and not 1 <= seconds <= 180:
+            raise ValueError("duration must be 1..180 s, or None for streaming")
+        current = self.hello()
+        if current["servo_power"] or not current["confirmed"] or current["baud"] < 1000000:
+            raise RuntimeError("need idle, confirmed firmware at >= 1 Mbps")
+        self.command_seq = 0
+        try:
+            self.control(10, 255 if seconds is None else seconds)
+            group = self.read_group(5)
+            if not group["enabled"] or not group["joints"]:
+                raise RuntimeError("no S288 response")
+            return group
+        except TimeoutError as error:
+            self.stop_drive()
+            raise TimeoutError("drive startup timed out: " + self.motors()["stop_reason"]) from error
+        except BaseException:
+            self.stop_drive()
+            raise
+
+    def read_group(self, timeout=0.1):
+        end = time.monotonic() + timeout
+        while True:
+            kind, _, p = self.read(end)
+            if kind == 0x34:
+                data = decode_group(p)
+                self.origin_us = data["time_us"]
+                return data
+
+    def drive(self, targets, timeout=0.024, *, imu=False, mount=None):
+        """Replace all active targets. Empty or omitted endpoints get the zero-torque packet."""
+        if not self.owner:
+            raise RuntimeError("call start_drive first")
+        if (
+            len(targets) > 15
+            or any(len(t) != 13 for t in targets)
+            or len(set(t[0] for t in targets)) != len(targets)
+        ):
+            raise ValueError("invalid/duplicate target list")
+        self.command_seq = (self.command_seq + 1) & 0xFFFFFFFF or 1
+        body = struct.pack("<IIIB", BOARD, self.owner, self.origin_us, len(targets)) + b"".join(targets)
+        begin = time.perf_counter_ns()
+        kind = 0x42 if imu else 0x40
+        retry = False
+        # A command is transmitted exactly once. A lost response may be queried
+        # by sequence and session only. Never extend the board's motion lease.
+        window = min(timeout, 0.0035 + (len(body) + 70 + 11 * len(targets)) * 10 / self.port.baudrate)
+        try:
+            response = self.exchange(kind, self.command_seq, body, window)
+        except TimeoutError:
+            remaining = timeout - (time.perf_counter_ns() - begin) * 1e-9
+            if remaining < 0.001:
+                raise
+            self.receipt_reads += 1
+            retry = True
+            self.buf.clear()
+            response = self.exchange_type(
+                0x44, kind + 1, self.command_seq, struct.pack("<II", BOARD, self.owner), remaining
+            )
+        end = time.perf_counter_ns()
+        if end - begin > timeout * 1e9:
+            raise TimeoutError("late motor response")
+        if len(response) < 9:
+            raise ValueError("short drive ACK")
+        status, accepted, sent = struct.unpack_from("<BII", response)
+        if status:
+            message = DRIVE_ERRORS.get(status, "unknown error")
+            if status in (2, 7):
+                last = self.motors()
+                if last["stop"]:
+                    message += ", " + last["stop_reason"]
+            raise RuntimeError(f"S288 command rejected ({status}): " + message)
+        state = decode_group(response[9:-54] if imu else response[9:])
+        if imu:
+            try:
+                state["imu"] = self.decode_sample(response[-54:], (end - begin) // 1000, timeout, mount)
+            except (TimeoutError, ValueError) as error:
+                state["imu"] = None
+                state["imu_error"] = str(error)
+        if not state["enabled"]:
+            raise RuntimeError("servo power off")
+        self.origin_us = state["time_us"]
+        fresh = {
+            j["bus"] * 16 + j["id"]
+            for j in state["joints"]
+            if j["fresh"] and not (j["fault"] or j["warning"] or j["timeout"])
+        }
+        if any(t[0] not in fresh for t in targets):
+            raise RuntimeError("invalid addressed motor")
+        state.update(
+            sequence=self.command_seq,
+            receipt_retried=retry,
+            accept_us=accepted,
+            send_us=sent,
+            queue_us=(sent - accepted) & 0xFFFFFFFF,
+            bus_us=(self.origin_us - sent) & 0xFFFFFFFF,
+            roundtrip_us=(end - begin) // 1000,
+            host_send_ns=begin,
+            host_receive_ns=end,
+        )
+        return state
+
+    def stop_drive(self):
+        self.owner = 0
+        state = self.control(6, 0)
+        if self.hello()["servo_power"]:
+            raise RuntimeError("servo supply did not turn off")
+        return state
 
     def motors(self):
         collected = []
@@ -339,7 +568,12 @@ class Link:
             raise ValueError("unexpected topology")
         if len(set((v["bus"], v["id"]) for v in collected)) != len(collected):
             raise ValueError("topology changed during read")
-        return dict(enabled=part["enabled"], stop=part["stop"], cached=collected)
+        return dict(
+            enabled=part["enabled"],
+            stop=part["stop"],
+            stop_reason=stop_detail(part["stop"], collected),
+            cached=collected,
+        )
 
     def watch(self, seconds):
         prev = None
@@ -618,6 +852,8 @@ def decode_group(p):
                 out_deg=pos * 360 / 8192,
                 speed_raw=speed,
                 rotor_raw=rotor,
+                position_rad=rotor / COUNTS_PER_RAD,
+                velocity_rad_s=speed / SPEED_PER_RAD_S,
             )
         entries.append(joint)
     return dict(time_us=int.from_bytes(p[:4], "little"), enabled=bool(p[4]), joints=entries)
@@ -670,6 +906,8 @@ def main():
     cmd.add_parser("scan")
     cmd.add_parser("version")
     cmd.add_parser("motors")
+    cmd.add_parser("buses")
+    cmd.add_parser("gap").add_argument("us", type=int, choices=range(0, 501, 10))
     cmd.add_parser("status")
     cmd.add_parser("calibration")
     measure = cmd.add_parser("measure")
@@ -714,7 +952,7 @@ def main():
         parser.error("seconds must be 1..180")
     with serial.Serial(
         opts.port,
-        115200,
+        115200 if opts.op == "upgrade" and opts.recovery else (opts.baud or 3000000),
         timeout=0.002,
         write_timeout=0.2,
         exclusive=True if sys.platform.startswith("linux") else None,
@@ -722,9 +960,11 @@ def main():
         link = Link(port)
         if opts.op != "upgrade" or not opts.recovery:
             info = link.discover(opts.baud)
-            if opts.op in ("version", "scan", "baud", "motors"):
+            if opts.op in ("version", "scan", "baud", "motors", "buses"):
                 if opts.op == "baud":
                     info = link.change_baud(opts.rate, info)
+                elif opts.op == "buses":
+                    info = link.buses()
                 elif opts.op == "motors":
                     info = link.motors()
                 print(json.dumps(info, ensure_ascii=False, indent=2))
@@ -751,6 +991,7 @@ def main():
         if opts.op != "upgrade":
             op, arg = {
                 "save-cal": (8, 0),
+                "gap": (11, getattr(opts, "us", 0) // 10),
                 "tilt": (9, int(getattr(opts, "mode", None) == "adaptive")),
                 "accel-cal": (
                     5,
