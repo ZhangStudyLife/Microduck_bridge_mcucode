@@ -1,15 +1,16 @@
 #include "bridge.h"
 #include "link.h"
+#include "rx.h"
 #include "slots.h"
 #include "calibration.h"
 #include "tilt.h"
 static uint32_t reset_reason, reset_at;
-static uint8_t rbuf[2048], tx[REPLY_LIMIT + 10], reply_buf[LIMIT + 10];
+static uint8_t rbuf[RX_CAPACITY], rx_batch[RX_CAPACITY], tx[REPLY_LIMIT + 10], reply_buf[LIMIT + 10];
 static Link link = {.current = DEFAULT_BAUD};
 volatile struct {
     uint32_t baud_divisor, scheduled, completed, dropped, rx_errors, accepted, crc_errors, out_of_order,
         expired, denied, parser_resync, imu_frames, queries, baud, phase, busy_rejects, restarts, rate_hz,
-        joint_frames, skipped_joint_frames;
+        joint_frames, skipped_joint_frames, rx_overruns;
 } uart;
 static unsigned waiting;
 static uint32_t sample_query;
@@ -91,13 +92,45 @@ static void next_part(void) {
         send_part();
 }
 static int transmitting(void) { return tx_len != 0; }
-static unsigned consumer;
+static RxPosition consumer;
+static volatile uint32_t rx_wraps, rx_gaps;
 static Parser parser;
+
+/* DMA2 status bits only. The SDK's DMA2 flag constants include a bank tag. */
+enum { RX_FULL = 0x2000u, RX_HALF = 0x4000u, RX_EVENTS = RX_FULL | RX_HALF };
+void DMA2_Channel4_IRQHandler(void) {
+    unsigned pending = DMA2->sts & RX_EVENTS;
+    if (!pending)
+        return;
+    DMA2->clr = pending;
+    /* Both flags latched: a long interrupt stall may have hidden whole laps. */
+    if (pending == RX_EVENTS)
+        rx_gaps++;
+    if (pending & RX_FULL)
+        rx_wraps++;
+    BaseType_t w = pdFALSE;
+    vTaskNotifyGiveFromISR(host, &w);
+    portYIELD_FROM_ISR(w);
+}
+static int rx_snapshot(RxPosition *p) {
+    __DMB();
+    uint32_t wraps = rx_wraps;
+    uint32_t gaps = rx_gaps;
+    uint32_t left = DMA2_CHANNEL4->dtcnt;
+    /* Defer on a reload or an IRQ crossing the sample. Never spin on DMA. */
+    if (!left || left > RX_CAPACITY || (DMA2->sts & RX_EVENTS) || wraps != rx_wraps)
+        return 0;
+    p->bytes = wraps * RX_CAPACITY + RX_CAPACITY - left;
+    p->gaps = gaps;
+    __DMB();
+    return 1;
+}
 
 volatile Stat cost_tx, cost_rx, wire_time;
 static volatile uint32_t tx_start;
 static void configure_baud(uint32_t rate) {
     NVIC_DisableIRQ(USART4_IRQn);
+    NVIC_DisableIRQ(DMA2_Channel4_IRQn);
     taskENTER_CRITICAL();
     TMR2->iden &= ~TMR_C2_INT;
     tx_len = tx_offset = 0;
@@ -111,7 +144,9 @@ static void configure_baud(uint32_t rate) {
     dma_reset(DMA2_CHANNEL3);
     dma_reset(DMA2_CHANNEL4);
     DMA2->clr = 0xff00;
-    consumer = parser.used = waiting = imu_pending = sample_query = 0;
+    consumer = (RxPosition){0};
+    rx_wraps = rx_gaps = 0;
+    parser.used = waiting = imu_pending = sample_query = 0;
     joints_sent = joints_seq;
     usart_init(USART4, rate, USART_DATA_8BITS, USART_STOP_1_BIT);
     uart.baud_divisor = USART4->baudr;
@@ -129,8 +164,12 @@ static void configure_baud(uint32_t rate) {
     d.loop_mode_enable = TRUE;
     d.buffer_size = sizeof(rbuf);
     dma_init(DMA2_CHANNEL4, &d);
+    dma_interrupt_enable(DMA2_CHANNEL4, DMA_HDT_INT | DMA_FDT_INT, TRUE);
     dmamux_init(DMA2MUX_CHANNEL3, DMAMUX_DMAREQ_ID_USART4_TX);
     dmamux_init(DMA2MUX_CHANNEL4, DMAMUX_DMAREQ_ID_USART4_RX);
+    NVIC_SetPriority(DMA2_Channel4_IRQn, 6);
+    NVIC_ClearPendingIRQ(DMA2_Channel4_IRQn);
+    NVIC_EnableIRQ(DMA2_Channel4_IRQn);
     DMA2_CHANNEL4->ctrl_bit.chen = 1;
     usart_dma_receiver_enable(USART4, TRUE);
     usart_dma_transmitter_enable(USART4, TRUE);
@@ -141,6 +180,9 @@ static void configure_baud(uint32_t rate) {
     NVIC_SetPriority(USART4_IRQn, 6);
     NVIC_ClearPendingIRQ(USART4_IRQn);
     NVIC_EnableIRQ(USART4_IRQn);
+}
+static void init_pins(void) {
+    /* Avoid GPIOA OMODE read-modify-writes during in-session UART recovery. */
     /* J1 RX=PA1, TX=PA0. */
     gpio_init_type pins;
     gpio_default_para_init(&pins);
@@ -529,6 +571,7 @@ void host_task(void *p) {
     host = xTaskGetCurrentTaskHandle();
     vTaskDelay(50);
     configure_baud(link.current);
+    init_pins();
 
     for (;;) {
         ulTaskNotifyTake(pdTRUE, 1);
@@ -551,11 +594,14 @@ void host_task(void *p) {
             (void)USART4->dt;
             parser.used = 0;
         }
-        unsigned head = (sizeof(rbuf) - DMA2_CHANNEL4->dtcnt) & (sizeof(rbuf) - 1);
-        while (consumer != head) {
-            ingest(rbuf[consumer]);
-            consumer = (consumer + 1) & (sizeof(rbuf) - 1);
+        int received = rx_take(&consumer, rbuf, rx_batch, rx_snapshot);
+        if (received < 0) {
+            uart.rx_overruns++;
+            uart.rx_errors++;
+            parser.used = 0;
         }
+        for (int i = 0; i < received; i++)
+            ingest(rx_batch[i]);
         record(&cost_rx, cyc() - began);
         uart.accepted = parser.good;
         uart.crc_errors = parser.crc;

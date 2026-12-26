@@ -11,6 +11,8 @@ python3 tools/build.py prepare
 cflags=(-std=c11 -O2 -Wall -Wextra -Werror -Isrc -Ibuild/generated)
 gcc "${cflags[@]}" tests/link_unit.c src/protocol.c src/link.c -o build/link_unit
 ./build/link_unit
+gcc "${cflags[@]}" tests/rx.c -o build/rx_test
+./build/rx_test
 gcc "${cflags[@]}" -shared -fPIC tests/link_peer.c src/protocol.c src/link.c -o build/link_peer.so
 python3 tests/serial_pty.py
 python3 tests/telemetry.py

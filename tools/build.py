@@ -70,7 +70,7 @@ def groups(slot):
             Path("src/drive.h"),
         ]
         group["Serial"] = [
-            Path("src") / x for x in ["host.c", "link.c", "protocol.c", "link.h", "protocol.h"]
+            Path("src") / x for x in ["host.c", "link.c", "protocol.c", "link.h", "protocol.h", "rx.h"]
         ]
         group["FreeRTOS"] = [
             Path("src/FreeRTOSConfig.h"),
